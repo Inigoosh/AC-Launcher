@@ -63,6 +63,7 @@ static void pickFolder(HWND hwnd) {
     if (SHGetPathFromIDListW(id, p)) { root = p; std::ofstream(exeDir / "ac_path.txt") << root.u8string(); refresh(); }
     CoTaskMemFree(id);
 }
+static std::atomic<bool> busy{false};
 static void wineOverride();
 static bool keepOpen() { std::error_code ec; return fs::exists(exeDir / "keep_open.txt", ec); }
 static bool start(const fs::path& exe, const std::wstring& args, const fs::path& dir, HANDLE* process) {
@@ -361,7 +362,6 @@ static void settingsPage(const char* title) {
     }
     ImGui::SameLine(); ImGui::TextUnformatted(status.c_str());
 }
-static std::atomic<bool> busy{false};
 static std::atomic<int> cspState{0}, cspMB{0};  // state: 1 downloading, 2 extracting, 3 done, 4 failed
 static const char* VERSIONS[] = { "0.2.11", "0.3.1", "0.3.0", "0.2.10", "0.2.9", "0.2.8", "0.2.7", "0.2.6", "0.2.5", "0.2.4",
     "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.79", "0.1.78", "0.1.77", "0.1.76", "0.1.75" };
