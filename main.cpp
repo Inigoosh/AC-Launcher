@@ -168,15 +168,33 @@ static void launch() {
     else if (start(root / "acs.exe", L"", root, nullptr)) status = "Starting game...";
     else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
 }
+static List favorites;
+static void loadFavorites() { std::ifstream in(exeDir / "favorites.txt"); std::string l; favorites.clear(); while (std::getline(in, l)) favorites.push_back(l); }
 static bool column(const char* id, const List& items, std::string& sel, float w) {
+    static char find[2][48];
+    char* query = find[id[0] == 'T'];
     bool changed = false;
     ImGui::BeginChild(id, ImVec2(w, 0), ImGuiChildFlags_Borders);
-    ImGui::TextDisabled("%s", id);
+    ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##find", "Search", query, 48);
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
         ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-    for (auto& s : items)
-        if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
+    auto lower = [](std::string t) { for (auto& c : t) c = (char)std::tolower((unsigned char)c); return t; };
+    for (int pass = 0; pass < 2; pass++)  // favorites first
+        for (auto& s : items) {
+            auto at = std::find(favorites.begin(), favorites.end(), s);
+            bool fav = at != favorites.end();
+            if (fav != (pass == 0) || lower(s).find(lower(query)) == std::string::npos) continue;
+            ImGui::PushID(s.c_str());
+            if (ImGui::Button(fav ? "*" : "+", ImVec2(36, 34))) {
+                if (fav) favorites.erase(at); else favorites.push_back(s);
+                std::ofstream out(exeDir / "favorites.txt");
+                for (auto& f : favorites) out << f << "\n";
+            }
+            ImGui::SameLine();
+            if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
+            ImGui::PopID();
+        }
     ImGui::EndChild();
     return changed;
 }
@@ -915,9 +933,22 @@ static void installBar() {  // upper right corner of every page
     }
     ImGui::EndDisabled();
 }
+static void modsList(const char* kind);
 static void appsPage() {
     static int tab = 0;
-    heading("Apps");
+    static int kind = 0;
+    heading("Mods");
+    const char* kinds[] = { "Cars", "Tracks", "Apps" };
+    for (int i = 0; i < 3; i++) {
+        if (i) ImGui::SameLine();
+        if (kind == i ? primary(kinds[i], ImVec2(150, 40)) : ImGui::Button(kinds[i], ImVec2(150, 40))) kind = i;
+    }
+    if (kind < 2) {
+        ImGui::BeginChild("mods", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        modsList(kind == 0 ? "cars" : "tracks");
+        ImGui::EndChild();
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         if (i) ImGui::SameLine();
         const char* label = i ? "Python apps" : "Lua apps";
@@ -954,6 +985,135 @@ static void appsPage() {
     }
     ImGui::EndChild();
 }
+static std::wstring openFile(const wchar_t* filter) {
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
+    o.lpstrFilter = filter; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.Flags = OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
+    return GetOpenFileNameW(&o) ? file : L"";
+}
+static bool tabs(const char* a, const char* b, int& tab) {
+    int old = tab;
+    if (tab == 0 ? primary(a, ImVec2(180, 40)) : ImGui::Button(a, ImVec2(180, 40))) tab = 0;
+    ImGui::SameLine();
+    if (tab == 1 ? primary(b, ImVec2(180, 40)) : ImGui::Button(b, ImVec2(180, 40))) tab = 1;
+    return old != tab;
+}
+static List iniFiles(const fs::path& dir) {
+    List out; std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".ini") out.push_back(it->path().filename().u8string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+static void garagePage() {
+    static int tab = 0; static std::string chosen, note;
+    heading("Garage"); tabs("Car setups", "Lap times", tab);
+    std::error_code ec;
+    fs::path docs = cfgDir().parent_path();
+    if (tab == 0) {
+        fs::path dir = docs / "setups" / fs::u8path(car) / fs::u8path(track);
+        ImGui::Text("%s  at  %s", car.c_str(), track.c_str());
+        if (ImGui::Button("Import setup") && !car.empty() && !track.empty()) {
+            std::wstring from = openFile(L"Setup\0*.ini\0");
+            if (!from.empty()) {
+                fs::create_directories(dir, ec);
+                fs::copy_file(from, dir / fs::path(from).filename(), fs::copy_options::overwrite_existing, ec);
+                note = ec ? "Import failed." : "Imported. Load it in the pits, under Setup.";
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Export selected") && !chosen.empty()) {
+            std::wstring to = presetDialog(true);  // saved as a ZIP
+            mz_zip_archive z = {};
+            std::ifstream in(dir / fs::u8path(chosen), std::ios::binary);
+            std::string data((std::istreambuf_iterator<char>(in)), {});
+            void* mem = nullptr; size_t size = 0;
+            if (!to.empty() && !data.empty() && mz_zip_writer_init_heap(&z, 0, 0)) {
+                if (mz_zip_writer_add_mem(&z, chosen.c_str(), data.data(), data.size(), MZ_DEFAULT_COMPRESSION) && mz_zip_writer_finalize_heap_archive(&z, &mem, &size)) {
+                    std::ofstream(fs::path(to), std::ios::binary).write((const char*)mem, size); note = "Exported.";
+                }
+                mz_free(mem); mz_zip_writer_end(&z);
+            }
+        }
+        ImGui::TextUnformatted(note.c_str());
+        ImGui::BeginChild("list", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        List files = iniFiles(dir);
+        for (auto& f : files) if (ImGui::Selectable(f.c_str(), f == chosen, 0, ImVec2(0, 34))) chosen = f;
+        if (files.empty()) ImGui::TextUnformatted("No setups for this car and track.");
+        ImGui::EndChild();
+    } else {
+        ImGui::BeginChild("laps", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        fs::path ini = docs / "personalbest.ini";
+        static wchar_t names[16384];
+        GetPrivateProfileSectionNamesW(names, 16384, ini.c_str());
+        int shown = 0;
+        for (wchar_t* n = names; *n; n += wcslen(n) + 1) {
+            int ms = GetPrivateProfileIntW(n, L"TIME", 0, ini.c_str());
+            if (ms <= 0) continue;
+            ImGui::Text("%d:%02d.%03d    %s", ms / 60000, ms / 1000 % 60, ms % 1000, fs::path(n).u8string().c_str()); shown++;
+        }
+        if (!shown) ImGui::TextUnformatted("No personal best times saved yet.");
+        ImGui::EndChild();
+    }
+}
+static void filtersPage() {
+    static int tab = 0; static std::string note;
+    heading("Filters and weather"); tabs("PP filters", "Weather", tab);
+    std::error_code ec;
+    if (tab == 0) {
+        fs::path dir = root / "system/cfg/ppfilters", ini = cfgDir() / "video.ini";
+        wchar_t now[128]; GetPrivateProfileStringW(L"POST_PROCESS", L"FILTER", L"default", now, 128, ini.c_str());
+        std::string current = fs::path(now).u8string();
+        if (ImGui::Button("Import filter (.ini)")) {
+            std::wstring from = openFile(L"PP filter\0*.ini\0");
+            if (!from.empty()) {
+                fs::copy_file(from, dir / fs::path(from).filename(), fs::copy_options::overwrite_existing, ec);
+                note = ec ? "Import failed." : "Imported.";
+            }
+        }
+        ImGui::SameLine(); ImGui::TextUnformatted(note.empty() ? "For a ZIP, use + Install mod." : note.c_str());
+        ImGui::BeginChild("list", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        for (auto& f : iniFiles(dir)) {
+            std::string name = f.substr(0, f.size() - 4);
+            if (ImGui::Selectable(name.c_str(), name == current, 0, ImVec2(0, 34))) {
+                WritePrivateProfileStringW(L"POST_PROCESS", L"FILTER", wide(name.c_str()).c_str(), ini.c_str());
+                WritePrivateProfileStringW(L"POST_PROCESS", L"ENABLED", L"1", ini.c_str());
+                note = "Selected " + name;
+            }
+        }
+        ImGui::EndChild();
+    } else {
+        ImGui::BeginChild("list", ImVec2(300, 0), ImGuiChildFlags_Borders);
+        for (auto& w : dirs(root / "content/weather")) if (ImGui::Selectable(w.c_str(), w == weather, 0, ImVec2(0, 34))) weather = w;
+        ImGui::EndChild();
+        ImGui::SameLine();
+        float width = ImGui::GetContentRegionAvail().x;
+        picture(root / "content/weather" / fs::u8path(weather) / "preview.png", ImVec2(width, width * 0.5f));
+    }
+}
+static void modsList(const char* kind) {  // cars or tracks: enable, disable, delete
+    std::error_code ec;
+    fs::path on = root / "content" / kind, off = root / "content" / (std::string(kind) + "_disabled");
+    List enabled = dirs(on), all = enabled, disabled = dirs(off);
+    all.insert(all.end(), disabled.begin(), disabled.end());
+    std::sort(all.begin(), all.end());
+    for (auto& a : all) {
+        bool active = std::find(enabled.begin(), enabled.end(), a) != enabled.end();
+        fs::path here = (active ? on : off) / fs::u8path(a);
+        ImGui::PushID(a.c_str());
+        if (ImGui::Button("Delete")) {
+            std::wstring ask = L"Permanently delete " + fs::u8path(a).wstring() + L"?";
+            if (MessageBoxW(GetActiveWindow(), ask.c_str(), L"Delete mod", MB_YESNO | MB_DEFBUTTON2) == IDYES) { fs::remove_all(here, ec); saveChoices(); refresh(); loadChoices();  // keeps your selection }
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox(a.c_str(), &active)) {
+            fs::create_directories(active ? on : off, ec);
+            fs::rename(here, (active ? on : off) / fs::u8path(a), ec);
+            saveChoices(); refresh(); loadChoices();  // keeps your selection
+        }
+        ImGui::PopID();
+    }
+}
 static void icon(int i, ImVec2 c) {
     ImDrawList* d = ImGui::GetWindowDrawList(); ImU32 w = IM_COL32_WHITE; float x = c.x, y = c.y;
     auto box = [&](float a, float b, float e, float f) { d->AddRectFilled(ImVec2(x + a, y + b), ImVec2(x + e, y + f), w, 2); };
@@ -964,6 +1124,8 @@ static void icon(int i, ImVec2 c) {
     else if (i == 4) { d->AddRect(ImVec2(x - 11, y - 8), ImVec2(x + 11, y + 6), w, 2, 0, 2); box(-5, 7, 5, 10); }
     else if (i == 5) { box(-10, -4, -4, 4); d->AddTriangleFilled(ImVec2(x - 6, y), ImVec2(x + 3, y - 10), ImVec2(x + 3, y + 10), w); box(7, -6, 9, 6); }
     else if (i == 6) for (int k = -1; k <= 1; k++) box(-10.0f, k * 7.0f - 2, 10.0f, k * 7.0f + 2);
+    else if (i == 11) { box(-10, -4, 10, 9); box(-4, -9, 4, -4); }
+    else if (i == 12) { d->AddCircle(c, 10, w, 0, 3); d->AddCircleFilled(c, 4, w); }
     else if (i == 10) { box(-10, -10, -2, -2); box(2, -10, 10, -2); box(-10, 2, -2, 10); box(2, 2, 10, 10); }
     else if (i == 9) { d->AddCircle(c, 10, w, 0, 3); d->AddLine(ImVec2(x - 5, y), ImVec2(x - 1, y + 4), w, 3); d->AddLine(ImVec2(x - 1, y + 4), ImVec2(x + 6, y - 4), w, 3); }
     else { d->AddCircle(c, 7, w, 0, 4); d->AddCircleFilled(c, 2, w); }
@@ -995,16 +1157,16 @@ static void draw(HWND hwnd) {
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
     ImGui::BeginChild("nav", ImVec2(200, 0), ImGuiChildFlags_Borders);
     heading("AC"); ImGui::TextDisabled("LAUNCHER");
-    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Apps" };
+    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Mods", "Garage", "Filters" };
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
-    for (int i : { 0, 1, 2, 3, 9, 4, 5, 10, 6, 8, 7 }) {
+    for (int i : { 0, 1, 2, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
         bool on = page == i;
-        if (on ? primary(names[i], ImVec2(-1, 46)) : ImGui::Button(names[i], ImVec2(-1, 46))) { page = i; loaded = -1; status.clear(); }
-        icon(i, ImVec2(p.x + 24, p.y + 23));
+        if (on ? primary(names[i], ImVec2(-1, 40)) : ImGui::Button(names[i], ImVec2(-1, 40))) { page = i; loaded = -1; status.clear(); }
+        icon(i, ImVec2(p.x + 24, p.y + 20));
     }
     ImGui::PopStyleVar();
     ImGui::EndChild();
@@ -1098,6 +1260,10 @@ static void draw(HWND hwnd) {
             if (close) fs::remove(exeDir / "keep_open.txt", ec); else std::ofstream(exeDir / "keep_open.txt") << 1;
         }
         ImGui::SameLine(); ImGui::TextUnformatted("Close launcher while playing (saves RAM)");
+    } else if (page == 11) {
+        garagePage();
+    } else if (page == 12) {
+        filtersPage();
     } else if (page == 10) {
         appsPage();
     } else if (page == 8) {
@@ -1169,6 +1335,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     ImGui_ImplWin32_Init(hwnd); ImGui_ImplDX11_Init(dev, ctx);
     refresh();
     loadChoices();
+    loadFavorites();
 
     int frames = 3; MSG msg = {};
     while (msg.message != WM_QUIT) {
