@@ -17,6 +17,7 @@
 #pragma comment(lib, "windowscodecs")
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -24,7 +25,6 @@
 #include <string>
 #include <vector>
 #include "imgui.h"
-#include "imgui_internal.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 namespace fs = std::filesystem;
@@ -70,6 +70,22 @@ static void pickFolder(HWND hwnd) {
 static std::atomic<bool> busy{false};
 static void wineOverride();
 static bool keepOpen() { std::error_code ec; return fs::exists(exeDir / "keep_open.txt", ec); }
+struct Find { DWORD pid; bool found; };
+static BOOL CALLBACK findWindowOf(HWND h, LPARAM p) {
+    Find* f = (Find*)p; DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == f->pid && IsWindowVisible(h)) f->found = true;
+    return TRUE;
+}
+static void waitForGame(HANDLE game) {  // also ends a game that hangs after its window has closed
+    bool seen = false; int gone = 0;
+    while (WaitForSingleObject(game, 1000) == WAIT_TIMEOUT) {
+        Find f{ GetProcessId(game), false };
+        EnumWindows(findWindowOf, (LPARAM)&f);
+        if (f.found) { seen = true; gone = 0; }
+        else if (seen && ++gone >= 15) { TerminateProcess(game, 0); WaitForSingleObject(game, 5000); break; }
+    }
+}
 static bool start(const fs::path& exe, const std::wstring& args, const fs::path& dir, HANDLE* process) {
     std::wstring cmd = L"\"" + exe.wstring() + L"\"" + args;
     STARTUPINFOW si = {}; si.cb = sizeof(si); PROCESS_INFORMATION pi = {};
@@ -80,9 +96,10 @@ static bool start(const fs::path& exe, const std::wstring& args, const fs::path&
 }
 static int penalties = 1, hour = 12, ambient = 26, road = 32, grip = 95, opponents = 5, laps = 5;
 static std::string weather = "3_clear";
+static int spawn = 0;  // 0 pit, 1 start line, 2 hot lap start
 static void saveChoices() {
     std::ofstream(exeDir / "last.txt") << driver << "\n" << car << "\n" << skin << "\n" << track << "\n" << layout << "\n" << hotlap << "\n"
-        << penalties << " " << hour << " " << ambient << " " << road << " " << grip << " " << opponents << " " << laps << "\n" << weather << "\n";
+        << penalties << " " << hour << " " << ambient << " " << road << " " << grip << " " << opponents << " " << laps << "\n" << weather << "\n" << spawn << "\n";
 }
 static void loadChoices() {
     std::ifstream in(exeDir / "last.txt");
@@ -95,7 +112,10 @@ static void loadChoices() {
     if (has(tracks, t)) { track = t; loadLayouts(); if (has(layouts, l)) layout = l; }
     hotlap = std::clamp(std::atoi(mode.c_str()), 0, 4);
     in >> penalties >> hour >> ambient >> road >> grip >> opponents >> laps >> std::ws;
-    if (in) std::getline(in, weather);
+    if (in) {
+        std::getline(in, weather);
+        std::string sp; if (std::getline(in, sp)) spawn = std::clamp(std::atoi(sp.c_str()), 0, 2);
+    }
     else { penalties = 1; hour = 12; ambient = 26; road = 32; grip = 95; opponents = 5; laps = 5; }
 }
 static void launch() {
@@ -120,7 +140,8 @@ static void launch() {
     static const char* types[] = { "1", "4", "3", "6", "7" };
     put(L"SESSION_0", L"NAME", names[hotlap]); put(L"SESSION_0", L"TYPE", types[hotlap]);
     put(L"SESSION_0", L"DURATION_MINUTES", hotlap == 2 || hotlap == 4 ? "0" : "60");
-    put(L"SESSION_0", L"SPAWN_SET", hotlap == 1 ? "HOTLAP_START" : hotlap == 2 || hotlap == 4 ? "START" : "PIT");
+    static const char* spawns[] = { "PIT", "START", "HOTLAP_START" };
+    put(L"SESSION_0", L"SPAWN_SET", hotlap == 2 || hotlap == 4 ? "START" : spawns[spawn]);  // races start on the grid
     int rivals = hotlap == 2 ? opponents : hotlap == 4 ? 1 : 0;
     put(L"RACE", L"CARS", std::to_string(rivals + 1));
     for (int i = 1; i <= rivals; i++) {
@@ -143,7 +164,7 @@ static void launch() {
     if (!fs::exists(root / "steam_appid.txt")) std::ofstream(root / "steam_appid.txt") << "244210";
     if (fs::exists(root / "dwrite.dll")) { wineOverride(); SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"dwrite=n,b"); }
     wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
-    if (!keepOpen() && !busy && start(self, L" --run", exeDir, nullptr)) PostQuitMessage(0);  // frees the launcher's memory
+    if (!keepOpen() && !busy && start(self, L" --run", exeDir, nullptr)) TerminateProcess(GetCurrentProcess(), 0);  // frees the launcher's memory, without a shutdown that can hang
     else if (start(root / "acs.exe", L"", root, nullptr)) status = "Starting game...";
     else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
 }
@@ -565,7 +586,7 @@ static std::string pretty(std::string s) {
     if (!s.empty()) s[0] = (char)std::toupper((unsigned char)s[0]);
     return s;
 }
-struct Item { std::string key, val; };
+struct Item { std::string key, val, label; float lo = 0, hi = 0, scale = 1; bool ranged = false, check = false; };
 struct Section { std::string name; std::vector<Item> items; };
 static bool cspReload = false;
 static std::string cspVersion() {  // CSP's own manifest, else what this launcher installed
@@ -585,8 +606,8 @@ static std::wstring presetDialog(bool save) {
     o.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
     return (save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o)) ? file : L"";
 }
-static std::string exportCsp() {
-    std::wstring to = presetDialog(true);
+static std::string exportCsp(std::wstring to = L"") {
+    if (to.empty()) to = presetDialog(true);
     if (to.empty()) return "";
     mz_zip_archive z = {};
     if (!mz_zip_writer_init_heap(&z, 0, 0)) return "Export failed.";
@@ -605,8 +626,8 @@ static std::string exportCsp() {
     if (!count) return "Nothing to export: you haven't changed any CSP setting.";
     return ok ? "Exported " + std::to_string(count) + " files." : "Export failed.";
 }
-static std::string importCsp() {
-    std::wstring from = presetDialog(false);
+static std::string importCsp(std::wstring from = L"", bool replace = false) {
+    if (from.empty()) from = presetDialog(false);
     if (from.empty()) return "";
     FILE* in = _wfopen(from.c_str(), L"rb");
     if (!in) return "Could not open the file.";
@@ -614,6 +635,12 @@ static std::string importCsp() {
     if (mz_zip_reader_init_cfile(&z, in, 0, 0)) {
         std::error_code ec; fs::path dir = cfgDir() / "extension";
         fs::create_directories(dir, ec);
+        if (replace) {
+            std::vector<fs::path> old;
+            for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+                if (it->path().extension() == ".ini") old.push_back(it->path());
+            for (auto& p : old) { fs::path bak = p; bak += ".bak"; fs::remove(bak, ec); fs::rename(p, bak, ec); }
+        }
         for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
             mz_zip_archive_file_stat st;
             if (!mz_zip_reader_file_stat(&z, i, &st)) continue;
@@ -631,112 +658,150 @@ static std::string importCsp() {
     cspReload = true;
     return count ? "Imported " + std::to_string(count) + " files." : "No CSP settings found in that ZIP.";
 }
-static void cspSettings() {  // group on the left, one section at a time, two columns
-    static std::string file;
+static void cspSettings() {  // Content Manager style: module list, then every section in compact columns
+    static std::string file, note;
     static std::vector<Section> secs;
-    static size_t cur = 0;
     static fs::path loadedFrom;
     fs::path defs = root / "extension/config", mine = cfgDir() / "extension";
     std::error_code ec;
     if (loadedFrom != defs || cspReload) { cspReload = false; loadedFrom = defs; file.clear(); secs.clear(); }
-    heading("CSP Settings");
-    static std::string note;
-    ImGui::TextDisabled("CSP %s", cspVersion().c_str());
-    ImGui::SameLine(); if (ImGui::Button("Import")) note = importCsp();
-    ImGui::SameLine(); if (ImGui::Button("Export")) note = exportCsp();
-    ImGui::SameLine(); ImGui::TextUnformatted(note.c_str());
     List files;
     for (fs::directory_iterator it(defs, ec), end; !ec && it != end; it.increment(ec))
         if (it->path().extension() == ".ini") files.push_back(it->path().filename().u8string());
     std::sort(files.begin(), files.end());
+    auto title = [](const std::string& f) { std::string t = pretty(f.substr(0, f.size() - 4)); for (auto& c : t) c = (char)std::toupper((unsigned char)c); return t; };
+    auto save = [&](const std::string& f, const std::string& sec, const std::string& key, const std::string& v) {
+        fs::create_directories(mine, ec);
+        WritePrivateProfileStringW(wide(sec.c_str()).c_str(), wide(key.c_str()).c_str(), wide(v.c_str()).c_str(), (mine / fs::u8path(f)).c_str());
+    };
     std::string picked;
-    ImGui::BeginChild("groups", ImVec2(300, 0), ImGuiChildFlags_Borders);
-    ImGuiIO& io = ImGui::GetIO();
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
-        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+    ImGui::BeginChild("groups", ImVec2(280, 0));
+    ImGui::TextDisabled("Extensions");
     for (auto& f : files) {
         ImGui::PushID(f.c_str());
         wchar_t def[16], now[16];
         GetPrivateProfileStringW(L"BASIC", L"ENABLED", L"", def, 16, (defs / fs::u8path(f)).c_str());
-        if (def[0] == L'0' || def[0] == L'1') {
+        bool on = false, has = def[0] == L'0' || def[0] == L'1';
+        if (has) {
             GetPrivateProfileStringW(L"BASIC", L"ENABLED", def, now, 16, (mine / fs::u8path(f)).c_str());
-            bool on = now[0] == L'1';
-            if (ImGui::Checkbox("##on", &on)) {
-                fs::create_directories(mine, ec);
-                WritePrivateProfileStringW(L"BASIC", L"ENABLED", on ? L"1" : L"0", (mine / fs::u8path(f)).c_str());
-                if (f == file) picked = f;  // reload the open group
-            }
-        } else ImGui::Dummy(ImVec2(ImGui::GetFrameHeight(), 0));
-        ImGui::SameLine();
-        if (ImGui::Selectable(pretty(f.substr(0, f.size() - 4)).c_str(), f == file, 0, ImVec2(0, 40)) && io.MouseDragMaxDistanceSqr[0] < 100) picked = f;
+            on = now[0] == L'1';
+        }
+        if (ImGui::Selectable(title(f).c_str(), f == file, 0, ImVec2(ImGui::GetContentRegionAvail().x - 44, 30))) picked = f;
+        if (has) {
+            ImGui::SameLine();
+            if (ImGui::Checkbox("##on", &on)) { save(f, "BASIC", "ENABLED", on ? "1" : "0"); if (f == file) picked = f; }
+        }
         ImGui::PopID();
     }
     ImGui::EndChild();
     if (file.empty() && picked.empty() && !files.empty()) picked = files[0];
     if (!picked.empty()) {
-        file = picked; secs.clear(); cur = 0;
+        file = picked; secs.clear();
         std::ifstream in(defs / fs::u8path(file)); std::string line;
         while (std::getline(in, line)) {
-            line = line.substr(0, line.find(';'));
+            size_t semi = line.find(';');
+            std::string note2 = semi == std::string::npos ? "" : line.substr(semi + 1);
+            line = line.substr(0, semi);
             line.erase(line.find_last_not_of(" \t\r") + 1);
             if (line.size() > 2 && line[0] == '[') { secs.push_back({ line.substr(1, line.find(']') - 1), {} }); continue; }
             size_t eq = line.find('=');
             if (secs.empty() || eq == std::string::npos) continue;
-            std::string key = line.substr(0, eq);
+            Item it;
+            it.key = line.substr(0, eq);
+            std::string def = line.substr(eq + 1);
             wchar_t buf[512];
-            GetPrivateProfileStringW(wide(secs.back().name.c_str()).c_str(), wide(key.c_str()).c_str(),
-                wide(line.substr(eq + 1).c_str()).c_str(), buf, 512, (mine / fs::u8path(file)).c_str());
-            std::string v = fs::path(buf).u8string();
-            secs.back().items.push_back({ key, v.substr(0, v.find(';')) });
+            GetPrivateProfileStringW(wide(secs.back().name.c_str()).c_str(), wide(it.key.c_str()).c_str(), wide(def.c_str()).c_str(), buf, 512, (mine / fs::u8path(file)).c_str());
+            it.val = fs::path(buf).u8string();
+            it.val = it.val.substr(0, it.val.find(';'));
+            // the comment reads like: Label; from 0 to 100%
+            std::string label = note2.substr(0, note2.find(';'));
+            label.erase(0, label.find_first_not_of(" \t"));
+            label.erase(label.find_last_not_of(" \t\r") + 1);
+            it.label = label.empty() ? pretty(it.key) : label;
+            size_t a = note2.find("from "), b = a == std::string::npos ? a : note2.find(" to ", a);
+            if (b != std::string::npos) {
+                it.lo = std::strtof(note2.c_str() + a + 5, nullptr);
+                char* stop = nullptr;
+                it.hi = std::strtof(note2.c_str() + b + 4, &stop);
+                if (stop && *stop == '%' && it.hi > 1.5f && std::fabs(std::strtof(def.c_str(), nullptr)) <= 1.5f) it.scale = 100;
+                float v = std::strtof(it.val.c_str(), nullptr) * it.scale;
+                it.ranged = it.hi > it.lo && v >= it.lo && v <= it.hi;  // anything odd stays a text box
+            }
+            it.check = !it.ranged && (it.val == "0" || it.val == "1");
+            secs.back().items.push_back(it);
         }
         secs.erase(std::remove_if(secs.begin(), secs.end(), [](const Section& s) { return s.items.empty(); }), secs.end());
     }
     ImGui::SameLine();
     ImGui::BeginChild("right");
-    if (secs.empty()) ImGui::TextUnformatted("Nothing to change in this group.");
-    else {
-        if (ImGui::Button("<", ImVec2(60, 0))) cur = (cur + secs.size() - 1) % secs.size();
-        ImGui::SameLine(); ImGui::SetNextItemWidth(-70);
-        if (ImGui::BeginCombo("##sec", pretty(secs[cur].name).c_str())) {
-            for (size_t i = 0; i < secs.size(); i++) {
-                ImGui::PushID((int)i);
-                if (ImGui::Selectable(pretty(secs[i].name).c_str(), i == cur, 0, ImVec2(0, 34))) cur = i;
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(">", ImVec2(60, 0))) cur = (cur + 1) % secs.size();
-        ImGui::BeginChild("rows", ImVec2(0, 0), ImGuiChildFlags_Borders);
-        Section& sec = secs[cur];
-        if (ImGui::BeginTable("t", 2, ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::BeginChild("body", ImVec2(0, -48));
+    if (!file.empty()) heading(title(file).c_str());
+    ImGui::TextDisabled("CSP %s", cspVersion().c_str());
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 5));
+    int columns = std::max(1, (int)(ImGui::GetContentRegionAvail().x / 360));
+    for (size_t n = 0; n < secs.size(); n++) {
+        Section& sec = secs[n];
+        ImGui::Spacing(); ImGui::TextUnformatted((pretty(sec.name) + ":").c_str()); ImGui::Separator();
+        ImGui::PushID((int)n);
+        if (ImGui::BeginTable("t", columns, ImGuiTableFlags_SizingStretchSame)) {
             for (size_t i = 0; i < sec.items.size(); i++) {
                 Item& it = sec.items[i];
-                ImGui::TableNextColumn();
-                ImGui::PushID((int)(cur * 1000 + i));
-                ImGui::TextWrapped("%s", pretty(it.key).c_str());
+                ImGui::TableNextColumn(); ImGui::PushID((int)i);
                 bool changed = false;
-                if (it.val == "0" || it.val == "1") {
+                if (it.check) {
                     bool on = it.val == "1";
-                    if (ImGui::Checkbox("##v", &on)) { it.val = on ? "1" : "0"; changed = true; }
+                    if (ImGui::Checkbox(it.label.c_str(), &on)) { it.val = on ? "1" : "0"; changed = true; }
                 } else {
-                    char b[256]; std::snprintf(b, sizeof(b), "%s", it.val.c_str());
-                    ImGui::SetNextItemWidth(-1);
-                    if (ImGui::InputText("##v", b, sizeof(b))) it.val = b;
+                    float wide_ = ImGui::GetContentRegionAvail().x, x = ImGui::GetCursorPosX();
+                    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(it.label.c_str());
+                    ImGui::SameLine(x + wide_ * 0.55f); ImGui::SetNextItemWidth(wide_ * 0.45f);
+                    if (it.ranged) {
+                        float v = std::strtof(it.val.c_str(), nullptr) * it.scale;
+                        if (ImGui::SliderFloat("##v", &v, it.lo, it.hi, it.scale > 1 ? "%.0f%%" : "%g")) {
+                            char b[32]; std::snprintf(b, sizeof(b), "%g", v / it.scale); it.val = b;
+                        }
+                    } else {
+                        char b[256]; std::snprintf(b, sizeof(b), "%s", it.val.c_str());
+                        if (ImGui::InputText("##v", b, sizeof(b))) it.val = b;
+                    }
                     changed = ImGui::IsItemDeactivatedAfterEdit();
                 }
-                if (changed) {  // saved straight away, to your own override file
-                    fs::create_directories(mine, ec);
-                    WritePrivateProfileStringW(wide(sec.name.c_str()).c_str(), wide(it.key.c_str()).c_str(),
-                        wide(it.val.c_str()).c_str(), (mine / fs::u8path(file)).c_str());
-                }
-                ImGui::Spacing();
+                if (changed) save(file, sec.name, it.key, it.val);
                 ImGui::PopID();
             }
             ImGui::EndTable();
         }
-        ImGui::EndChild();
+        ImGui::PopID();
     }
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
+    if (ImGui::Button("Import")) note = importCsp();
+    ImGui::SameLine(); if (ImGui::Button("Export")) note = exportCsp();
+    static char preset[48] = "My preset";
+    static std::string chosen;
+    fs::path presets = exeDir / "presets";
+    ImGui::SameLine(); ImGui::SetNextItemWidth(180); ImGui::InputText("##name", preset, sizeof(preset));
+    ImGui::SameLine(); if (ImGui::Button("Save preset")) {
+        std::string name = preset;
+        if (name.empty() || name.find_first_of("/\\:*?\"<>|.") != std::string::npos) note = "Use a name without symbols.";
+        else {
+            fs::create_directories(presets, ec);
+            note = exportCsp((presets / fs::u8path(name + ".zip")).wstring());
+            chosen = name;
+        }
+    }
+    ImGui::SameLine(); ImGui::SetNextItemWidth(180);
+    if (ImGui::BeginCombo("##presets", chosen.empty() ? "Presets" : chosen.c_str())) {
+        for (fs::directory_iterator it(presets, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() != ".zip") continue;
+            std::string name = it->path().stem().u8string();
+            if (ImGui::Selectable(name.c_str(), name == chosen, 0, ImVec2(0, 30))) chosen = name;
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(); if (ImGui::Button("Load") && !chosen.empty())
+        note = importCsp((presets / fs::u8path(chosen + ".zip")).wstring(), true);
+    ImGui::SameLine(); ImGui::TextUnformatted(note.c_str());
     ImGui::EndChild();
 }
 static void cspPage() {
@@ -860,6 +925,15 @@ static void draw(HWND hwnd) {
         }
         ImGui::SameLine(); bool pen = penalties != 0;
         if (ImGui::Checkbox("Penalties", &pen)) penalties = pen;
+        ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("SPAWN");
+        if (hotlap == 2 || hotlap == 4) { ImGui::SameLine(); ImGui::TextUnformatted("Starting grid"); }
+        else {
+            const char* places[] = { "Pit", "Start line", "Hot lap start" };
+            for (int i = 0; i < 3; i++) {
+                ImGui::SameLine();
+                if (slant(places[i], ImVec2(160, 36), spawn == i)) spawn = i;
+            }
+        }
         if (ImGui::BeginTable("cond", 3, ImGuiTableFlags_SizingStretchSame)) {
             auto slider = [](const char* label, const char* id, int* v, int lo, int hi, const char* fmt) {
                 ImGui::TableNextColumn(); ImGui::TextDisabled("%s", label);
@@ -946,7 +1020,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
         HANDLE game = nullptr;
         if (start(root / "acs.exe", L"", root, &game)) {
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-            WaitForSingleObject(game, INFINITE);
+            waitForGame(game);
             CloseHandle(game);
         }
         start(exe, L"", exeDir, nullptr);
