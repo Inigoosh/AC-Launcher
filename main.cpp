@@ -1103,13 +1103,13 @@ static void modsList(const char* kind) {  // cars or tracks: enable, disable, de
         ImGui::PushID(a.c_str());
         if (ImGui::Button("Delete")) {
             std::wstring ask = L"Permanently delete " + fs::u8path(a).wstring() + L"?";
-            if (MessageBoxW(GetActiveWindow(), ask.c_str(), L"Delete mod", MB_YESNO | MB_DEFBUTTON2) == IDYES) { fs::remove_all(here, ec); saveChoices(); refresh(); loadChoices();  // keeps your selection }
+            if (MessageBoxW(GetActiveWindow(), ask.c_str(), L"Delete mod", MB_YESNO | MB_DEFBUTTON2) == IDYES) { fs::remove_all(here, ec); saveChoices(); refresh(); loadChoices(); }
         }
         ImGui::SameLine();
         if (ImGui::Checkbox(a.c_str(), &active)) {
             fs::create_directories(active ? on : off, ec);
             fs::rename(here, (active ? on : off) / fs::u8path(a), ec);
-            saveChoices(); refresh(); loadChoices();  // keeps your selection
+            saveChoices(); refresh(); loadChoices();
         }
         ImGui::PopID();
     }
