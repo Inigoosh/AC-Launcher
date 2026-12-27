@@ -1,0 +1,627 @@
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <shlobj.h>
+#include <wincodec.h>
+#include <wininet.h>
+#include <atomic>
+#include <thread>
+#include "miniz.h"
+#pragma comment(lib, "wininet")
+#pragma comment(lib, "advapi32")
+#include <map>
+#pragma comment(lib, "windowscodecs")
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+#include "imgui.h"
+#include "imgui_impl_win32.h"
+#include "imgui_impl_dx11.h"
+namespace fs = std::filesystem;
+using List = std::vector<std::string>;
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+static ID3D11Device* dev; static ID3D11DeviceContext* ctx;
+static IDXGISwapChain* swap; static ID3D11RenderTargetView* rtv;
+static fs::path root, exeDir;
+static List cars, skins, tracks, layouts;
+static std::string car, skin, track, layout, status;
+static char driver[64] = "Driver";
+static int hotlap = 0;
+
+static List dirs(const fs::path& p) {
+    List out; std::error_code ec;
+    for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_directory(ec)) out.push_back(it->path().filename().u8string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+static std::string first(const List& l) { return l.empty() ? "" : l[0]; }
+static void loadSkins() { skins = car.empty() ? List() : dirs(root / "content/cars" / fs::u8path(car) / "skins"); skin = first(skins); }
+static void loadLayouts() {
+    layouts.clear();
+    fs::path ui = root / "content/tracks" / fs::u8path(track) / "ui";
+    if (!track.empty()) for (auto& d : dirs(ui)) if (fs::exists(ui / fs::u8path(d) / "ui_track.json")) layouts.push_back(d);
+    layout = first(layouts);
+}
+static void refresh() {
+    cars = dirs(root / "content/cars"); car = first(cars); loadSkins();
+    tracks = dirs(root / "content/tracks"); track = first(tracks); loadLayouts();
+}
+static void pickFolder(HWND hwnd) {
+    BROWSEINFOW bi = {}; bi.hwndOwner = hwnd; bi.lpszTitle = L"Folder that contains acs.exe";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE id = SHBrowseForFolderW(&bi);
+    if (!id) return;
+    wchar_t p[MAX_PATH];
+    if (SHGetPathFromIDListW(id, p)) { root = p; std::ofstream(exeDir / "ac_path.txt") << root.u8string(); refresh(); }
+    CoTaskMemFree(id);
+}
+static void wineOverride();
+static void launch() {
+    std::error_code ec;
+    if (!fs::exists(root / "acs.exe") || car.empty() || track.empty()) { status = "Pick the game folder, a car and a track."; return; }
+    wchar_t docs[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs))) { status = "Documents folder not found."; return; }
+    fs::path cfg = fs::path(docs) / "Assetto Corsa" / "cfg", ini = cfg / "race.ini";
+    fs::create_directories(cfg, ec);
+    fs::copy_file(ini, cfg / "race.ini.bak", fs::copy_options::overwrite_existing, ec);
+    bool ok = true;
+    auto put = [&](const wchar_t* s, const wchar_t* k, const std::string& v) {
+        ok = WritePrivateProfileStringW(s, k, fs::u8path(v).wstring().c_str(), ini.c_str()) && ok;
+    };
+    for (int i = 1; i < 32; i++) WritePrivateProfileStringW((L"CAR_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
+    for (int i = 1; i < 8; i++) WritePrivateProfileStringW((L"SESSION_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
+    put(L"RACE", L"MODEL", car); put(L"RACE", L"SKIN", skin); put(L"RACE", L"TRACK", track);
+    put(L"RACE", L"CONFIG_TRACK", layout); put(L"RACE", L"CARS", "1");
+    put(L"CAR_0", L"MODEL", "-"); put(L"CAR_0", L"SKIN", skin); put(L"CAR_0", L"DRIVER_NAME", driver);
+    put(L"SESSION_0", L"NAME", hotlap ? "Hot lap" : "Practice"); put(L"SESSION_0", L"TYPE", hotlap ? "4" : "1");
+    put(L"SESSION_0", L"DURATION_MINUTES", "60"); put(L"SESSION_0", L"SPAWN_SET", hotlap ? "HOTLAP_START" : "PIT");
+    if (!ok) { status = "Could not write race.ini."; return; }
+    if (!fs::exists(root / "steam_appid.txt")) std::ofstream(root / "steam_appid.txt") << "244210";
+    if (fs::exists(root / "dwrite.dll")) { wineOverride(); SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"dwrite=n,b"); }
+    STARTUPINFOW si = { sizeof(si) }; PROCESS_INFORMATION pi = {};
+    if (CreateProcessW((root / "acs.exe").c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, root.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); status = "Starting game...";
+    } else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
+}
+static bool column(const char* id, const List& items, std::string& sel, float w) {
+    bool changed = false;
+    ImGui::BeginChild(id, ImVec2(w, 0), ImGuiChildFlags_Borders);
+    ImGui::TextDisabled("%s", id);
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
+        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+    for (auto& s : items)
+        if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
+    ImGui::EndChild();
+    return changed;
+}
+static const ImVec4 RED(0.88f, 0.06f, 0.16f, 1);
+static int page = 0, loaded = -1;
+struct Set { int page; const char* label; const char* file; const char* sec; const char* key; int kind; float lo, hi; const char* def; std::string val; bool touched; };
+// kind: 0 slider, 1 toggle, 2 choice (options in def, first is the default)
+static Set sets[] = {
+    {3, "Input method", "controls.ini", "HEADER", "INPUT_METHOD", 2, 0, 0, "KEYBOARD|X360|WHEEL"},
+    {3, "Steering stick", "controls.ini", "X360", "STEER_THUMB", 2, 0, 0, "LEFT|RIGHT"},
+    {3, "Steering gamma", "controls.ini", "X360", "STEER_GAMMA", 0, 1, 4, "2"},
+    {3, "Steering filter", "controls.ini", "X360", "STEER_FILTER", 0, 0, 1, "0.6"},
+    {3, "Speed sensitivity", "controls.ini", "X360", "SPEED_SENSITIVITY", 0, 0, 1, "0.5"},
+    {3, "Deadzone", "controls.ini", "X360", "STEER_DEADZONE", 0, 0, 0.5f, "0.05"},
+    {3, "Steering speed", "controls.ini", "X360", "STEER_SPEED", 0, 0, 1, "0.2"},
+    {3, "Rumble", "controls.ini", "X360", "RUMBLE_INTENSITY", 0, 0, 1, "1"},
+    {3, "Gas key", "controls.ini", "KEYBOARD", "GAS", 4, 0, 0, "0x26"},
+    {3, "Brake key", "controls.ini", "KEYBOARD", "BRAKE", 4, 0, 0, "0x28"},
+    {3, "Right key", "controls.ini", "KEYBOARD", "RIGHT", 4, 0, 0, "0x27"},
+    {3, "Left key", "controls.ini", "KEYBOARD", "LEFT", 4, 0, 0, "0x25"},
+    {3, "Minimum steering", "controls.ini", "KEYBOARD", "MINIMUM_STEERING", 0, 0, 1, "0"},
+    {3, "Steering speed", "controls.ini", "KEYBOARD", "STEERING_SPEED", 0, 0, 5, "2.4"},
+    {3, "Opposite direction speed", "controls.ini", "KEYBOARD", "STEERING_OPPOSITE_DIRECTION_SPEED", 0, 0, 5, "2.6"},
+    {3, "Steering gain", "controls.ini", "KEYBOARD", "STEER_GAIN", 0, 0, 1, "0.18"},
+    {3, "Return speed", "controls.ini", "KEYBOARD", "STEER_RESET_SPEED", 0, 0, 5, "0.4"},
+    {3, "Lookahead points", "controls.ini", "KEYBOARD", "LOOKAHEAD_POINTS", 3, 0, 20, "6"},
+    {3, "Mouse steering", "controls.ini", "KEYBOARD", "MOUSE_STEER", 1, 0, 0, "0"},
+    {3, "Mouse gas and brake", "controls.ini", "KEYBOARD", "MOUSE_ACCELERATOR_BRAKE", 1, 0, 0, "0"},
+    {3, "Mouse speed", "controls.ini", "KEYBOARD", "MOUSE_SPEED", 0, 0, 1, "0.1"},
+    {4, "Width", "video.ini", "VIDEO", "WIDTH", 2, 0, 0, "1280|960|1600|1920"},
+    {4, "Height", "video.ini", "VIDEO", "HEIGHT", 2, 0, 0, "720|540|900|1080"},
+    {4, "Fullscreen", "video.ini", "VIDEO", "FULLSCREEN", 1, 0, 0, "1"},
+    {4, "Vertical sync", "video.ini", "VIDEO", "VSYNC", 1, 0, 0, "0"},
+    {4, "Anti-aliasing", "video.ini", "VIDEO", "AASAMPLES", 2, 0, 0, "2|1|4"},
+    {4, "Anisotropic filtering", "video.ini", "VIDEO", "ANISOTROPIC", 2, 0, 0, "8|0|2|4|16"},
+    {4, "Shadow size", "video.ini", "VIDEO", "SHADOW_MAP_SIZE", 2, 0, 0, "1024|512|2048"},
+    {4, "Refresh rate (Hz)", "video.ini", "VIDEO", "REFRESH", 2, 0, 0, "60|90|120|144"},
+    {4, "World detail", "video.ini", "ASSETTOCORSA", "WORLD_DETAIL", 3, 0, 5, "3"},
+    {4, "Smoke", "video.ini", "EFFECTS", "SMOKE", 3, 0, 5, "2"},
+    {4, "Motion blur", "video.ini", "EFFECTS", "MOTION_BLUR", 3, 0, 12, "0"},
+    {4, "Saturation", "video.ini", "SATURATION", "LEVEL", 3, 0, 200, "100"},
+    {4, "Post-processing", "video.ini", "POST_PROCESS", "ENABLED", 1, 0, 0, "0"},
+    {4, "PP quality", "video.ini", "POST_PROCESS", "QUALITY", 3, 0, 5, "2"},
+    {4, "Glare", "video.ini", "POST_PROCESS", "GLARE", 3, 0, 5, "2"},
+    {4, "Depth of field", "video.ini", "POST_PROCESS", "DOF", 3, 0, 5, "0"},
+    {4, "FXAA", "video.ini", "POST_PROCESS", "FXAA", 1, 0, 0, "0"},
+    {4, "Rays of God", "video.ini", "POST_PROCESS", "RAYS_OF_GOD", 1, 0, 0, "0"},
+    {4, "Heat shimmer", "video.ini", "POST_PROCESS", "HEAT_SHIMMER", 1, 0, 0, "0"},
+    {4, "PP filter", "video.ini", "POST_PROCESS", "FILTER", 2, 0, 0, "default"},
+    {4, "HQ mirrors", "video.ini", "MIRROR", "HQ", 1, 0, 0, "0"},
+    {4, "Mirror resolution", "video.ini", "MIRROR", "SIZE", 2, 0, 0, "512|0|256|1024"},
+    {4, "Reflection resolution", "video.ini", "CUBEMAP", "SIZE", 2, 0, 0, "512|0|256|1024|2048"},
+    {4, "Reflection faces per frame", "video.ini", "CUBEMAP", "FACES_PER_FRAME", 3, 0, 6, "1"},
+    {4, "Reflection distance (m)", "video.ini", "CUBEMAP", "FARPLANE", 3, 0, 1000, "500"},
+    {4, "Hide arms", "video.ini", "ASSETTOCORSA", "HIDE_ARMS", 1, 0, 0, "0"},
+    {4, "Hide steering wheel", "video.ini", "ASSETTOCORSA", "HIDE_STEER", 1, 0, 0, "0"},
+    {4, "Lock steering animation", "video.ini", "ASSETTOCORSA", "LOCK_STEER", 1, 0, 0, "0"},
+    {5, "Master", "audio.ini", "LEVELS", "MASTER", 0, 0, 1, "1"},
+    {5, "Engine", "audio.ini", "LEVELS", "ENGINE", 0, 0, 1, "1"},
+    {5, "Tyres", "audio.ini", "LEVELS", "TYRES", 0, 0, 1, "1"},
+    {5, "Surfaces", "audio.ini", "LEVELS", "SURFACES", 0, 0, 1, "1"},
+    {5, "Wind", "audio.ini", "LEVELS", "WIND", 0, 0, 1, "1"},
+};
+static fs::path cfgDir() {
+    wchar_t docs[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs))) return fs::path();
+    return fs::path(docs) / "Assetto Corsa" / "cfg";
+}
+static std::wstring wide(const char* s) { return fs::u8path(s).wstring(); }
+static Set* waiting = nullptr;  // key binding that is listening
+static bool visible(const Set& s) {
+    if (s.page != page) return false;
+    if (page != 3 || std::string(s.sec) == "HEADER") return true;
+    if (sets[0].val != s.sec) return false;  // sets[0] is the input method
+    std::string key = s.key;
+    if (key == "MOUSE_SPEED" || key == "MOUSE_ACCELERATOR_BRAKE") {
+        for (auto& m : sets) if (std::string(m.key) == "MOUSE_STEER") return m.val == "1";
+    }
+    return true;
+}
+static void loadSets() {
+    waiting = nullptr;
+    for (auto& s : sets) if (s.page == page) {
+        wchar_t buf[128];
+        GetPrivateProfileStringW(wide(s.sec).c_str(), wide(s.key).c_str(), L"", buf, 128, (cfgDir() / s.file).c_str());
+        std::string v = fs::path(buf).u8string();
+        v = v.substr(0, v.find(';'));
+        v.erase(v.find_last_not_of(" \t") + 1);
+        std::string d = s.def;
+        s.val = v.empty() ? d.substr(0, d.find('|')) : v;
+        s.touched = false;
+    }
+    loaded = page;
+}
+static void apply() {
+    std::error_code ec;
+    fs::path dir = cfgDir();
+    if (dir.empty()) { status = "Documents folder not found."; return; }
+    fs::create_directories(dir, ec);
+    bool ok = true;
+    for (auto& s : sets) if (s.page == page && s.touched) {
+        fs::path f = dir / s.file, bak = f; bak += ".bak";
+        if (!fs::exists(bak)) fs::copy_file(f, bak, ec);
+        ok = WritePrivateProfileStringW(wide(s.sec).c_str(), wide(s.key).c_str(), wide(s.val.c_str()).c_str(), f.c_str()) && ok;
+    }
+    for (auto& s : sets) if (s.page == page && s.touched && std::string(s.key) == "REFRESH")
+        ok = WritePrivateProfileStringW(L"REFRESH", L"VALUE", wide(s.val.c_str()).c_str(), (dir / s.file).c_str()) && ok;
+    status = ok ? "Saved." : "Could not save.";
+    loaded = -1;
+}
+static void heading(const char* t) { ImGui::SetWindowFontScale(1.6f); ImGui::TextUnformatted(t); ImGui::SetWindowFontScale(1); }
+static bool primary(const char* label, ImVec2 size) {
+    ImGui::PushStyleColor(ImGuiCol_Button, RED);
+    bool hit = ImGui::Button(label, size);
+    ImGui::PopStyleColor();
+    return hit;
+}
+static void combo(const char* label, const List& items, std::string& sel) {
+    ImGui::TextDisabled("%s", label);
+    ImGui::PushID(label); ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##c", sel.c_str())) {
+        for (auto& s : items) if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 30))) sel = s;
+        ImGui::EndCombo();
+    }
+    ImGui::PopID();
+}
+struct Tex { ID3D11ShaderResourceView* view = nullptr; UINT w = 0, h = 0; };
+static Tex texture(const fs::path& p) {  // loads once, then cached
+    static std::map<std::wstring, Tex> cache;
+    auto found = cache.find(p.wstring());
+    if (found != cache.end()) return found->second;
+    Tex t; IWICImagingFactory* f = nullptr; IWICBitmapDecoder* d = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* c = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(f->CreateDecoderFromFilename(p.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d)) &&
+        SUCCEEDED(d->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&c)) &&
+        SUCCEEDED(c->Initialize(fr, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+        c->GetSize(&t.w, &t.h);
+        if (t.w && t.h && t.w <= 4096 && t.h <= 4096) {
+            std::vector<BYTE> px((size_t)t.w * t.h * 4);
+            if (SUCCEEDED(c->CopyPixels(nullptr, t.w * 4, (UINT)px.size(), px.data()))) {
+                D3D11_TEXTURE2D_DESC td = {}; td.Width = t.w; td.Height = t.h; td.MipLevels = td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA data = { px.data(), t.w * 4, 0 };
+                ID3D11Texture2D* tex = nullptr;
+                if (SUCCEEDED(dev->CreateTexture2D(&td, &data, &tex))) { dev->CreateShaderResourceView(tex, nullptr, &t.view); tex->Release(); }
+            }
+        }
+    }
+    if (c) c->Release(); if (fr) fr->Release(); if (d) d->Release(); if (f) f->Release();
+    cache[p.wstring()] = t;
+    return t;
+}
+static void picture(const fs::path& p, ImVec2 size) {  // cropped to fill the box
+    ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + size.x, a.y + size.y), u0(0, 0), u1(1, 1);
+    Tex t = texture(p);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (t.view) {
+        float have = (float)t.w / t.h, want = size.x / size.y;
+        if (have > want) { u0.x = (1 - want / have) / 2; u1.x = 1 - u0.x; }
+        else { u0.y = (1 - have / want) / 2; u1.y = 1 - u0.y; }
+        dl->AddImageRounded((ImTextureID)t.view, a, b, u0, u1, IM_COL32_WHITE, 10);
+    } else dl->AddRectFilled(a, b, IM_COL32(30, 33, 42, 255), 10);
+    ImGui::Dummy(size);
+}
+static fs::path carImage() { return root / "content/cars" / fs::u8path(car) / "skins" / fs::u8path(skin) / "preview.jpg"; }
+static fs::path trackImage() {
+    fs::path ui = root / "content/tracks" / fs::u8path(track) / "ui";
+    return (layout.empty() ? ui : ui / fs::u8path(layout)) / "preview.png";
+}
+static bool toggle(const char* id, bool* v) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool hit = ImGui::InvisibleButton(id, ImVec2(64, 34));
+    if (hit) *v = !*v;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + 64, p.y + 34), *v ? IM_COL32(224, 16, 42, 255) : IM_COL32(60, 63, 72, 255), 17);
+    dl->AddCircleFilled(ImVec2(p.x + (*v ? 47 : 17), p.y + 17), 13, IM_COL32_WHITE);
+    return hit;
+}
+static void settingsPage(const char* title) {
+    if (loaded != page) loadSets();
+    heading(title);
+    int count = 0; for (auto& s : sets) if (visible(s)) count++;
+    float w = (ImGui::GetContentRegionAvail().x - 10) / 2;
+    int n = 0;
+    ImGui::BeginChild("left", ImVec2(w, -70), ImGuiChildFlags_Borders);
+    for (auto& s : sets) if (visible(s)) {
+        if (n++ == (count + 1) / 2) { ImGui::EndChild(); ImGui::SameLine(); ImGui::BeginChild("right", ImVec2(w, -70), ImGuiChildFlags_Borders); }
+        ImGui::PushID(&s);
+        ImGui::TextUnformatted(s.label);
+        ImGui::SetNextItemWidth(-1);
+        if (s.kind == 0) {
+            float scale = s.page == 5 ? 100.0f : 1.0f, v = std::strtof(s.val.c_str(), nullptr) * scale;
+            if (ImGui::SliderFloat("##v", &v, s.lo * scale, s.hi * scale, scale > 1 ? "%.0f%%" : "%.2f")) {
+                char b[16]; std::snprintf(b, sizeof(b), "%.2f", v / scale); s.val = b; s.touched = true;
+            }
+        } else if (s.kind == 4) {
+            int code = (int)std::strtol(s.val.c_str(), nullptr, 16);
+            wchar_t name[64] = L"";
+            LONG scan = (LONG)MapVirtualKeyW(code, MAPVK_VK_TO_VSC) << 16;
+            if (code >= 0x21 && code <= 0x2E) scan |= 1 << 24;  // arrows, Home, End and so on
+            GetKeyNameTextW(scan, name, 64);
+            std::string shown = waiting == &s ? "Press a key (Esc cancels)" : (name[0] ? fs::path(name).u8string() : s.val);
+            if (ImGui::Button(shown.c_str(), ImVec2(-1, 0))) waiting = &s;
+        } else if (s.kind == 3) {
+            int v = std::atoi(s.val.c_str());
+            if (ImGui::SliderInt("##v", &v, (int)s.lo, (int)s.hi)) { s.val = std::to_string(v); s.touched = true; }
+        } else if (s.kind == 1) {
+            bool on = s.val == "1";
+            if (toggle("##v", &on)) { s.val = on ? "1" : "0"; s.touched = true; }
+        } else if (ImGui::BeginCombo("##v", s.val.c_str())) {
+            std::string all = s.def; size_t a = 0;
+            if (std::string(s.key) == "FILTER") {  // list the filters installed in the game
+                std::error_code ec;
+                for (fs::directory_iterator it(root / "system/cfg/ppfilters", ec), end; !ec && it != end; it.increment(ec))
+                    if (it->path().extension() == ".ini") all += "|" + it->path().stem().u8string();
+            }
+            while (a < all.size()) {
+                size_t b = all.find('|', a); if (b == std::string::npos) b = all.size();
+                std::string o = all.substr(a, b - a);
+                if (ImGui::Selectable(o.c_str(), o == s.val, 0, ImVec2(0, 30))) { s.val = o; s.touched = true; }
+                a = b + 1;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    if (ImGui::Button("Reload", ImVec2(200, 52))) loaded = -1;
+    ImGui::SameLine();
+    if (primary("Apply", ImVec2(200, 52))) apply();
+    ImGui::SameLine(); ImGui::TextUnformatted(status.c_str());
+}
+static std::atomic<bool> busy{false};
+static std::atomic<int> cspState{0}, cspMB{0};  // state: 1 downloading, 2 extracting, 3 done, 4 failed
+static const char* VERSIONS[] = { "0.2.11", "0.3.1", "0.3.0", "0.2.10", "0.2.9", "0.2.8", "0.2.7", "0.2.6", "0.2.5", "0.2.4",
+    "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.79", "0.1.78", "0.1.77", "0.1.76", "0.1.75" };
+static void wineOverride() {  // makes Wine load CSP's dwrite.dll instead of its own
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Wine\\DllOverrides", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr)) return;
+    const wchar_t v[] = L"native,builtin";
+    RegSetValueExW(k, L"dwrite", 0, REG_SZ, (const BYTE*)v, sizeof(v));
+    RegCloseKey(k);
+}
+static bool download(const std::string& url, const fs::path& to) {
+    HINTERNET net = InternetOpenW(L"ACLauncher", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    HINTERNET u = net ? InternetOpenUrlA(net, url.c_str(), nullptr, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0) : nullptr;
+    DWORD code = 0, len = sizeof(code), got = 0; size_t total = 0;
+    bool ok = u && HttpQueryInfoW(u, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &code, &len, nullptr) && code == 200;
+    std::ofstream out(to, std::ios::binary);
+    std::vector<char> buf(262144);
+    while (ok) {
+        ok = InternetReadFile(u, buf.data(), (DWORD)buf.size(), &got) != 0;
+        if (!ok || !got) break;
+        out.write(buf.data(), got); total += got; cspMB = (int)(total >> 20);
+        ok = out.good();
+    }
+    if (u) InternetCloseHandle(u);
+    if (net) InternetCloseHandle(net);
+    return ok && total > 0;
+}
+static bool unzip(const fs::path& file, const fs::path& dest) {
+    FILE* in = _wfopen(file.c_str(), L"rb");
+    if (!in) return false;
+    mz_zip_archive z = {};
+    bool ok = mz_zip_reader_init_cfile(&z, in, 0, 0) != 0;
+    if (ok) {
+        ok = mz_zip_reader_locate_file(&z, "dwrite.dll", nullptr, 0) >= 0;  // must be a CSP package
+        for (mz_uint i = 0; ok && i < mz_zip_reader_get_num_files(&z); i++) {
+            mz_zip_archive_file_stat st;
+            if (!mz_zip_reader_file_stat(&z, i, &st)) { ok = false; break; }
+            std::string n = st.m_filename;
+            if (n.empty() || n[0] == '/' || n[0] == '\\' || n.find("..") != std::string::npos || n.find(':') != std::string::npos) continue;
+            fs::path to = dest / fs::u8path(n); std::error_code ec;
+            if (mz_zip_reader_is_file_a_directory(&z, i)) { fs::create_directories(to, ec); continue; }
+            fs::create_directories(to.parent_path(), ec);
+            FILE* out = _wfopen(to.c_str(), L"wb");
+            ok = out && mz_zip_reader_extract_to_cfile(&z, i, out, 0);
+            if (out) fclose(out);
+        }
+        mz_zip_reader_end(&z);
+    }
+    fclose(in);
+    return ok;
+}
+static void installCsp(std::string version, fs::path game) {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / ("csp_" + version + ".zip");
+    cspMB = 0; cspState = 1;
+    bool ok = download("https://acstuff.club/patch/?get=" + version, tmp);
+    if (ok) { cspState = 2; ok = unzip(tmp, game); }
+    if (ok) { fs::remove(game / "dwrite.dll.disabled", ec); wineOverride(); }
+    fs::remove(tmp, ec);
+    cspState = ok ? 3 : 4; busy = false;
+}
+static void cspSettings() {
+    static std::string file;
+    static std::vector<std::pair<std::string, std::string>> keys;  // "[section]" rows have an empty value
+    static std::vector<std::string> values;
+    fs::path defs = root / "extension/config", mine = cfgDir() / "extension";
+    std::error_code ec;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##file", file.empty() ? "Choose a CSP settings group" : file.c_str())) {
+        for (fs::directory_iterator it(defs, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() != ".ini") continue;
+            std::string name = it->path().filename().u8string();
+            if (!ImGui::Selectable(name.c_str(), name == file, 0, ImVec2(0, 30))) continue;
+            file = name; keys.clear(); values.clear();
+            std::ifstream in(it->path()); std::string line, sec;
+            while (std::getline(in, line)) {
+                line = line.substr(0, line.find(';'));
+                line.erase(line.find_last_not_of(" \t\r") + 1);
+                if (line.size() > 2 && line[0] == '[') { sec = line.substr(1, line.find(']') - 1); keys.push_back({ sec, "" }); values.push_back(""); continue; }
+                size_t eq = line.find('=');
+                if (sec.empty() || eq == std::string::npos) continue;
+                std::string key = line.substr(0, eq);
+                wchar_t buf[512];
+                GetPrivateProfileStringW(wide(sec.c_str()).c_str(), wide(key.c_str()).c_str(), wide(line.substr(eq + 1).c_str()).c_str(),
+                    buf, 512, (mine / fs::u8path(file)).c_str());
+                std::string v = fs::path(buf).u8string();
+                keys.push_back({ sec, key }); values.push_back(v.substr(0, v.find(';')));
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::BeginChild("csprows", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    for (size_t i = 0; i < keys.size(); i++) {
+        if (keys[i].second.empty()) { ImGui::SeparatorText(keys[i].first.c_str()); continue; }
+        ImGui::PushID((int)i);
+        ImGui::TextUnformatted(keys[i].second.c_str()); ImGui::SameLine(ImGui::GetWindowWidth() * 0.6f);
+        bool changed = false;
+        if (values[i] == "0" || values[i] == "1") {
+            bool on = values[i] == "1";
+            if (toggle("##v", &on)) { values[i] = on ? "1" : "0"; changed = true; }
+        } else {
+            char b[256]; std::snprintf(b, sizeof(b), "%s", values[i].c_str());
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputText("##v", b, sizeof(b))) values[i] = b;
+            changed = ImGui::IsItemDeactivatedAfterEdit();
+        }
+        if (changed) {  // saved straight away, to your own override file
+            fs::create_directories(mine, ec);
+            WritePrivateProfileStringW(wide(keys[i].first.c_str()).c_str(), wide(keys[i].second.c_str()).c_str(),
+                wide(values[i].c_str()).c_str(), (mine / fs::u8path(file)).c_str());
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+}
+static void cspPage() {
+    static int pick = 0;
+    heading("Custom Shaders Patch");
+    std::error_code ec;
+    ImGui::SetNextItemWidth(200);
+    ImGui::Combo("##version", &pick, VERSIONS, IM_ARRAYSIZE(VERSIONS));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (primary("Download and install", ImVec2(260, 0))) {
+        if (!fs::exists(root / "acs.exe", ec)) status = "Pick the game folder first (Settings).";
+        else { busy = true; status.clear(); std::thread(installCsp, std::string(VERSIONS[pick]), root).detach(); }
+    }
+    ImGui::EndDisabled();
+    if (cspState == 1) ImGui::Text("Downloading: %d MB", (int)cspMB);
+    else if (cspState == 2) ImGui::TextUnformatted("Extracting...");
+    else if (cspState == 3) ImGui::TextUnformatted("CSP installed.");
+    else if (cspState == 4) ImGui::TextUnformatted("Download or install failed.");
+    if (!status.empty()) ImGui::TextUnformatted(status.c_str());
+    if (busy) return;
+    fs::path on = root / "dwrite.dll", off = root / "dwrite.dll.disabled";
+    bool active = fs::exists(on, ec);
+    if (!active && !fs::exists(off, ec)) { ImGui::TextUnformatted("CSP is not installed. The game runs vanilla."); return; }
+    if (toggle("##csp", &active)) {
+        if (active) { fs::remove(on, ec); fs::rename(off, on, ec); }
+        else { fs::remove(off, ec); fs::rename(on, off, ec); }
+        status = ec ? "Close the game and try again." : "";
+    }
+    ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP active" : "CSP not active (vanilla)");
+    cspSettings();
+}
+static void icon(int i, ImVec2 c) {
+    ImDrawList* d = ImGui::GetWindowDrawList(); ImU32 w = IM_COL32_WHITE; float x = c.x, y = c.y;
+    auto box = [&](float a, float b, float e, float f) { d->AddRectFilled(ImVec2(x + a, y + b), ImVec2(x + e, y + f), w, 2); };
+    if (i == 0) { d->AddTriangleFilled(ImVec2(x - 11, y - 1), ImVec2(x, y - 11), ImVec2(x + 11, y - 1), w); box(-7, -2, 7, 9); }
+    else if (i == 1) { box(-11, -1, 11, 6); box(-6, -7, 6, 0); box(-9, 5, -4, 10); box(4, 5, 9, 10); }
+    else if (i == 2) d->AddEllipse(c, ImVec2(12, 7), w, -0.4f, 0, 3);
+    else if (i == 3) { d->AddCircle(c, 10, w, 0, 3); box(-9, -1, 9, 2); box(-1, 0, 2, 9); }
+    else if (i == 4) { d->AddRect(ImVec2(x - 11, y - 8), ImVec2(x + 11, y + 6), w, 2, 0, 2); box(-5, 7, 5, 10); }
+    else if (i == 5) { box(-10, -4, -4, 4); d->AddTriangleFilled(ImVec2(x - 6, y), ImVec2(x + 3, y - 10), ImVec2(x + 3, y + 10), w); box(7, -6, 9, 6); }
+    else if (i == 6) for (int k = -1; k <= 1; k++) box(-10.0f, k * 7.0f - 2, 10.0f, k * 7.0f + 2);
+    else { d->AddCircle(c, 7, w, 0, 4); d->AddCircleFilled(c, 2, w); }
+}
+static void draw(HWND hwnd) {
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+    ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
+    ImGui::BeginChild("nav", ImVec2(180, 0), ImGuiChildFlags_Borders);
+    heading("AC"); ImGui::TextDisabled("LAUNCHER");
+    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings" };
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
+    for (int i = 0; i < 8; i++) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        bool on = page == i;
+        if (on ? primary(names[i], ImVec2(-1, 46)) : ImGui::Button(names[i], ImVec2(-1, 46))) { page = i; loaded = -1; status.clear(); }
+        icon(i, ImVec2(p.x + 24, p.y + 23));
+    }
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("body");
+    float half = (ImGui::GetContentRegionAvail().x - 10) / 2;
+    if (page == 0) {
+        fs::path exeHero = exeDir / "hero.jpg";
+        ImVec2 start = ImGui::GetCursorPos();
+        float full = ImGui::GetContentRegionAvail().x;
+        picture(fs::exists(exeHero) ? exeHero : carImage(), ImVec2(full, 260));
+        ImVec2 after = ImGui::GetCursorPos(), a = ImGui::GetItemRectMin();
+        ImGui::GetWindowDrawList()->AddRectFilledMultiColor(a, ImVec2(a.x + full * 0.65f, a.y + 260),
+            IM_COL32(8, 9, 12, 240), IM_COL32(8, 9, 12, 0), IM_COL32(8, 9, 12, 0), IM_COL32(8, 9, 12, 240));
+        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 40)); heading("Welcome back, driver.");
+        ImGui::SetCursorPosX(start.x + 24); ImGui::TextUnformatted("Drive. Race. Repeat.");
+        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 150));
+        if (primary("LAUNCH GAME", ImVec2(260, 70))) launch();
+        ImGui::SetCursorPos(after);
+        auto card = [&](const char* id, const char* title, const std::string& name, const fs::path& img, int go) {
+            ImGui::BeginChild(id, ImVec2(half, 120), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+            picture(img, ImVec2(150, 90)); ImGui::SameLine();
+            ImGui::BeginGroup(); ImGui::TextDisabled("%s", title); ImGui::TextUnformatted(name.c_str());
+            if (ImGui::Button("Change")) page = go;
+            ImGui::EndGroup(); ImGui::EndChild();
+        };
+        card("c", "Car", car, carImage(), 1); ImGui::SameLine(); card("t", "Track", track, trackImage(), 2);
+        ImGui::TextWrapped("%s", status.c_str());
+    } else if (page == 1) {
+        if (column("CARS", cars, car, half)) loadSkins();
+        ImGui::SameLine(); ImGui::BeginChild("opt");
+        picture(carImage(), ImVec2(half, half * 0.5f));
+        combo("LIVERY", skins, skin);
+        ImGui::TextDisabled("DRIVER");
+        ImGui::SetNextItemWidth(-1); ImGui::InputText("##driver", driver, sizeof(driver));
+        ImGui::EndChild();
+    } else if (page == 2) {
+        if (column("TRACKS", tracks, track, half)) loadLayouts();
+        ImGui::SameLine(); ImGui::BeginChild("opt");
+        picture(trackImage(), ImVec2(half, half * 0.5f));
+        combo("LAYOUT", layouts, layout);
+        ImGui::RadioButton("Practice", &hotlap, 0); ImGui::SameLine(); ImGui::RadioButton("Hot lap", &hotlap, 1);
+        ImGui::EndChild();
+    } else if (page == 6) {
+        cspPage();
+    } else if (page == 7) {
+        heading("Settings");
+        ImGui::TextDisabled("GAME FOLDER"); ImGui::TextWrapped("%s", root.u8string().c_str());
+        if (ImGui::Button("Browse", ImVec2(220, 52))) pickFolder(hwnd);
+        if (ImGui::Button("Rescan cars and tracks", ImVec2(220, 52))) refresh();
+    } else settingsPage(names[page]);
+    ImGui::EndChild();
+    ImGui::End();
+}
+static void target() {
+    ID3D11Texture2D* back = nullptr;
+    if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&back)))) { dev->CreateRenderTargetView(back, nullptr, &rtv); back->Release(); }
+}
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (waiting && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN)) {
+        if (w != VK_ESCAPE) {
+            char b[8]; std::snprintf(b, sizeof(b), "0x%02X", (unsigned)w);
+            waiting->val = b; waiting->touched = true;
+        }
+        waiting = nullptr;
+        return 0;
+    }
+    if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
+    if (m == WM_SIZE && swap && w != SIZE_MINIMIZED) {
+        if (rtv) { rtv->Release(); rtv = nullptr; }
+        swap->ResizeBuffers(0, LOWORD(l), HIWORD(l), DXGI_FORMAT_UNKNOWN, 0); target();
+    }
+    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    CoInitialize(nullptr);
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    root = exeDir = fs::path(exe).parent_path();
+    std::string saved; std::ifstream in(exeDir / "ac_path.txt");
+    if (std::getline(in, saved) && !saved.empty()) root = fs::u8path(saved);
+
+    WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ACLauncher";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&wc);
+    HWND hwnd = CreateWindowW(wc.lpszClassName, L"ACLauncher", WS_OVERLAPPEDWINDOW, 50, 50, 1100, 600, nullptr, nullptr, inst, nullptr);
+    DXGI_SWAP_CHAIN_DESC sd = {}; sd.BufferCount = 2; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.OutputWindow = hwnd; sd.SampleDesc.Count = 1; sd.Windowed = TRUE;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &sd, &swap, &dev, nullptr, &ctx))) {
+        MessageBoxW(hwnd, L"DirectX 11 is not available. Check DXVK in the container.", L"Error", MB_OK); return 1;
+    }
+    target(); ShowWindow(hwnd, SW_MAXIMIZE);
+    ImGui::CreateContext(); ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr;
+    for (const char* f : { "C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf", "C:\\Windows\\Fonts\\arial.ttf" })
+        if (fs::exists(f)) { io.Fonts->AddFontFromFileTTF(f, 20.0f); break; }
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.Colors[ImGuiCol_Button] = st.Colors[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.13f, 0.17f, 1);
+    st.Colors[ImGuiCol_ButtonHovered] = st.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.22f, 0.27f, 1);
+    st.Colors[ImGuiCol_SliderGrab] = st.Colors[ImGuiCol_SliderGrabActive] = st.Colors[ImGuiCol_CheckMark] = RED;
+    st.GrabMinSize = 30;
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.FrameRounding = s.ChildRounding = 6; s.FramePadding = ImVec2(12, 10); s.ItemSpacing = ImVec2(10, 10); s.ScrollbarSize = 26;
+    s.Colors[ImGuiCol_Header] = s.Colors[ImGuiCol_HeaderActive] = ImVec4(0.80f, 0.06f, 0.15f, 1);
+    ImGui_ImplWin32_Init(hwnd); ImGui_ImplDX11_Init(dev, ctx);
+    refresh();
+
+    int frames = 3; MSG msg = {};
+    while (msg.message != WM_QUIT) {
+        if (frames <= 0) WaitMessage();  // idle: no drawing until something happens
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); frames = 3; }
+        if (msg.message == WM_QUIT || !rtv) { frames = 0; continue; }
+        ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
+        draw(hwnd);
+        if (busy) frames = 2;  // keep progress moving
+        ImGui::Render();
+        const float bg[4] = { 0.06f, 0.07f, 0.08f, 1 };
+        ctx->OMSetRenderTargets(1, &rtv, nullptr); ctx->ClearRenderTargetView(rtv, bg);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        swap->Present(1, 0); frames--;
+    }
+    ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
+    return 0;
+}
