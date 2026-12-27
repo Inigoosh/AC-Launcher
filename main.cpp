@@ -168,33 +168,15 @@ static void launch() {
     else if (start(root / "acs.exe", L"", root, nullptr)) status = "Starting game...";
     else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
 }
-static List favorites;
-static void loadFavorites() { std::ifstream in(exeDir / "favorites.txt"); std::string l; favorites.clear(); while (std::getline(in, l)) favorites.push_back(l); }
 static bool column(const char* id, const List& items, std::string& sel, float w) {
-    static char find[2][48];
-    char* query = find[id[0] == 'T'];
     bool changed = false;
     ImGui::BeginChild(id, ImVec2(w, 0), ImGuiChildFlags_Borders);
-    ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##find", "Search", query, 48);
+    ImGui::TextDisabled("%s", id);
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
         ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-    auto lower = [](std::string t) { for (auto& c : t) c = (char)std::tolower((unsigned char)c); return t; };
-    for (int pass = 0; pass < 2; pass++)  // favorites first
-        for (auto& s : items) {
-            auto at = std::find(favorites.begin(), favorites.end(), s);
-            bool fav = at != favorites.end();
-            if (fav != (pass == 0) || lower(s).find(lower(query)) == std::string::npos) continue;
-            ImGui::PushID(s.c_str());
-            if (ImGui::Button(fav ? "*" : "+", ImVec2(36, 34))) {
-                if (fav) favorites.erase(at); else favorites.push_back(s);
-                std::ofstream out(exeDir / "favorites.txt");
-                for (auto& f : favorites) out << f << "\n";
-            }
-            ImGui::SameLine();
-            if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
-            ImGui::PopID();
-        }
+    for (auto& s : items)
+        if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
     ImGui::EndChild();
     return changed;
 }
@@ -230,7 +212,7 @@ static std::vector<Set> sets = {
     {4, "Vertical sync", "video.ini", "VIDEO", "VSYNC", 1, 0, 0, "0"},
     {4, "Anti-aliasing", "video.ini", "VIDEO", "AASAMPLES", 2, 0, 0, "2|1|4"},
     {4, "Anisotropic filtering", "video.ini", "VIDEO", "ANISOTROPIC", 2, 0, 0, "8|0|2|4|16"},
-    {4, "Shadow size", "video.ini", "VIDEO", "SHADOW_MAP_SIZE", 2, 0, 0, "1024|512|2048"},
+    {4, "Shadow size", "video.ini", "VIDEO", "SHADOW_MAP_SIZE", 2, 0, 0, "1024|0|256|512|2048"},
     {4, "Refresh rate (Hz)", "video.ini", "VIDEO", "REFRESH", 2, 0, 0, "60|90|120|144"},
     {4, "World detail", "video.ini", "ASSETTOCORSA", "WORLD_DETAIL", 3, 0, 5, "3"},
     {4, "Smoke", "video.ini", "EFFECTS", "SMOKE", 3, 0, 5, "2"},
@@ -933,58 +915,6 @@ static void installBar() {  // upper right corner of every page
     }
     ImGui::EndDisabled();
 }
-static void modsList(const char* kind);
-static void appsPage() {
-    static int tab = 0;
-    static int kind = 0;
-    heading("Mods");
-    const char* kinds[] = { "Cars", "Tracks", "Apps" };
-    for (int i = 0; i < 3; i++) {
-        if (i) ImGui::SameLine();
-        if (kind == i ? primary(kinds[i], ImVec2(150, 40)) : ImGui::Button(kinds[i], ImVec2(150, 40))) kind = i;
-    }
-    if (kind < 2) {
-        ImGui::BeginChild("mods", ImVec2(0, 0), ImGuiChildFlags_Borders);
-        modsList(kind == 0 ? "cars" : "tracks");
-        ImGui::EndChild();
-        return;
-    }
-    for (int i = 0; i < 2; i++) {
-        if (i) ImGui::SameLine();
-        const char* label = i ? "Python apps" : "Lua apps";
-        if (tab == i ? primary(label, ImVec2(180, 40)) : ImGui::Button(label, ImVec2(180, 40))) tab = i;
-    }
-    std::error_code ec;
-    ImGui::BeginChild("apps", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    if (tab == 0) {  // Lua apps: a disabled one is moved aside
-        fs::path on = root / "apps/lua", off = root / "apps/lua_disabled";
-        List enabled = dirs(on), all = enabled, disabled = dirs(off);
-        all.insert(all.end(), disabled.begin(), disabled.end());
-        std::sort(all.begin(), all.end());
-        for (auto& a : all) {
-            bool active = std::find(enabled.begin(), enabled.end(), a) != enabled.end();
-            if (ImGui::Checkbox(a.c_str(), &active)) {
-                fs::create_directories(active ? on : off, ec);
-                fs::rename((active ? off : on) / fs::u8path(a), (active ? on : off) / fs::u8path(a), ec);
-            }
-        }
-        if (all.empty()) ImGui::TextUnformatted("No Lua apps installed.");
-    } else {  // Python apps: switched in python.ini
-        fs::path ini = cfgDir() / "python.ini";
-        List all = dirs(root / "apps/python");
-        for (auto& a : all) {
-            std::string sec = a;
-            for (auto& c : sec) c = (char)std::toupper((unsigned char)c);
-            bool active = GetPrivateProfileIntW(wide(sec.c_str()).c_str(), L"ACTIVE", 0, ini.c_str()) != 0;
-            if (ImGui::Checkbox(a.c_str(), &active)) {
-                fs::create_directories(ini.parent_path(), ec);
-                WritePrivateProfileStringW(wide(sec.c_str()).c_str(), L"ACTIVE", active ? L"1" : L"0", ini.c_str());
-            }
-        }
-        if (all.empty()) ImGui::TextUnformatted("No Python apps installed.");
-    }
-    ImGui::EndChild();
-}
 static std::wstring openFile(const wchar_t* filter) {
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
@@ -1091,29 +1021,6 @@ static void filtersPage() {
         picture(root / "content/weather" / fs::u8path(weather) / "preview.png", ImVec2(width, width * 0.5f));
     }
 }
-static void modsList(const char* kind) {  // cars or tracks: enable, disable, delete
-    std::error_code ec;
-    fs::path on = root / "content" / kind, off = root / "content" / (std::string(kind) + "_disabled");
-    List enabled = dirs(on), all = enabled, disabled = dirs(off);
-    all.insert(all.end(), disabled.begin(), disabled.end());
-    std::sort(all.begin(), all.end());
-    for (auto& a : all) {
-        bool active = std::find(enabled.begin(), enabled.end(), a) != enabled.end();
-        fs::path here = (active ? on : off) / fs::u8path(a);
-        ImGui::PushID(a.c_str());
-        if (ImGui::Button("Delete")) {
-            std::wstring ask = L"Permanently delete " + fs::u8path(a).wstring() + L"?";
-            if (MessageBoxW(GetActiveWindow(), ask.c_str(), L"Delete mod", MB_YESNO | MB_DEFBUTTON2) == IDYES) { fs::remove_all(here, ec); saveChoices(); refresh(); loadChoices(); }
-        }
-        ImGui::SameLine();
-        if (ImGui::Checkbox(a.c_str(), &active)) {
-            fs::create_directories(active ? on : off, ec);
-            fs::rename(here, (active ? on : off) / fs::u8path(a), ec);
-            saveChoices(); refresh(); loadChoices();
-        }
-        ImGui::PopID();
-    }
-}
 static void icon(int i, ImVec2 c) {
     ImDrawList* d = ImGui::GetWindowDrawList(); ImU32 w = IM_COL32_WHITE; float x = c.x, y = c.y;
     auto box = [&](float a, float b, float e, float f) { d->AddRectFilled(ImVec2(x + a, y + b), ImVec2(x + e, y + f), w, 2); };
@@ -1161,7 +1068,7 @@ static void draw(HWND hwnd) {
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
-    for (int i : { 0, 1, 2, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
+    for (int i : { 0, 1, 2, 11, 3, 9, 4, 12, 5, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
         bool on = page == i;
@@ -1264,8 +1171,6 @@ static void draw(HWND hwnd) {
         garagePage();
     } else if (page == 12) {
         filtersPage();
-    } else if (page == 10) {
-        appsPage();
     } else if (page == 8) {
         cspSettings();
     } else settingsPage(names[page]);
@@ -1335,7 +1240,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     ImGui_ImplWin32_Init(hwnd); ImGui_ImplDX11_Init(dev, ctx);
     refresh();
     loadChoices();
-    loadFavorites();
 
     int frames = 3; MSG msg = {};
     while (msg.message != WM_QUIT) {
