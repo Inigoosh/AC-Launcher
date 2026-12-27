@@ -861,7 +861,7 @@ static bool slant(const char* label, ImVec2 size, bool on, float scale = 1.0f) {
     ImU32 col = on ? IM_COL32(224, 16, 42, 255) : ImGui::IsItemHovered() ? IM_COL32(52, 56, 70, 255) : IM_COL32(31, 33, 43, 255);
     d->AddQuadFilled(ImVec2(p.x + k, p.y), ImVec2(p.x + size.x, p.y), ImVec2(p.x + size.x - k, p.y + size.y), ImVec2(p.x, p.y + size.y), col);
     ImFont* font = ImGui::GetFont(); float fs = ImGui::GetFontSize() * scale;
-    const char* end = ImGui::FindRenderedTextEnd(label);
+    const char* end = strstr(label, "##"); if (!end) end = label + strlen(label);
     ImVec2 t = font->CalcTextSizeA(fs, FLT_MAX, 0, label, end);
     d->AddText(font, fs, ImVec2(p.x + (size.x - t.x) / 2, p.y + (size.y - t.y) / 2), IM_COL32_WHITE, label, end);
     return hit;
