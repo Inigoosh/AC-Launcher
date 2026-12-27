@@ -9,6 +9,7 @@
 #include "miniz.h"
 #pragma comment(lib, "wininet")
 #pragma comment(lib, "advapi32")
+#pragma comment(lib, "user32")
 #include <map>
 #pragma comment(lib, "windowscodecs")
 #include <algorithm>
@@ -63,6 +64,15 @@ static void pickFolder(HWND hwnd) {
     CoTaskMemFree(id);
 }
 static void wineOverride();
+static bool keepOpen() { std::error_code ec; return fs::exists(exeDir / "keep_open.txt", ec); }
+static bool start(const fs::path& exe, const std::wstring& args, const fs::path& dir, HANDLE* process) {
+    std::wstring cmd = L"\"" + exe.wstring() + L"\"" + args;
+    STARTUPINFOW si = {}; si.cb = sizeof(si); PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    if (process) *process = pi.hProcess; else CloseHandle(pi.hProcess);
+    return true;
+}
 static void launch() {
     std::error_code ec;
     if (!fs::exists(root / "acs.exe") || car.empty() || track.empty()) { status = "Pick the game folder, a car and a track."; return; }
@@ -85,10 +95,10 @@ static void launch() {
     if (!ok) { status = "Could not write race.ini."; return; }
     if (!fs::exists(root / "steam_appid.txt")) std::ofstream(root / "steam_appid.txt") << "244210";
     if (fs::exists(root / "dwrite.dll")) { wineOverride(); SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"dwrite=n,b"); }
-    STARTUPINFOW si = { sizeof(si) }; PROCESS_INFORMATION pi = {};
-    if (CreateProcessW((root / "acs.exe").c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, root.c_str(), &si, &pi)) {
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); status = "Starting game...";
-    } else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
+    wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
+    if (!keepOpen() && !busy && start(self, L" --run", exeDir, nullptr)) PostQuitMessage(0);  // frees the launcher's memory
+    else if (start(root / "acs.exe", L"", root, nullptr)) status = "Starting game...";
+    else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
 }
 static bool column(const char* id, const List& items, std::string& sel, float w) {
     bool changed = false;
@@ -277,6 +287,22 @@ static bool toggle(const char* id, bool* v) {
     dl->AddCircleFilled(ImVec2(p.x + (*v ? 47 : 17), p.y + 17), 13, IM_COL32_WHITE);
     return hit;
 }
+static void autofill(int height) {  // height 0 means the full screen size
+    DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) || !dm.dmPelsHeight) { status = "Could not read the screen size."; return; }
+    int w = dm.dmPelsWidth, h = dm.dmPelsHeight;
+    if (height && height < h) { w = (w * height / h) & ~1; h = height; }
+    for (auto& s : sets) if (s.page == 4) {
+        std::string key = s.key;
+        if (key == "WIDTH") s.val = std::to_string(w);
+        else if (key == "HEIGHT") s.val = std::to_string(h);
+        else if (key == "FULLSCREEN") s.val = "1";
+        else if (key == "REFRESH" && dm.dmDisplayFrequency > 1) s.val = std::to_string(dm.dmDisplayFrequency);
+        else continue;
+        s.touched = true;
+    }
+    status = std::to_string(w) + "x" + std::to_string(h) + " filled in. Tap Apply.";
+}
 static void settingsPage(const char* title) {
     if (loaded != page) loadSets();
     heading(title);
@@ -329,6 +355,10 @@ static void settingsPage(const char* title) {
     if (ImGui::Button("Reload", ImVec2(200, 52))) loaded = -1;
     ImGui::SameLine();
     if (primary("Apply", ImVec2(200, 52))) apply();
+    if (page == 4) {
+        ImGui::SameLine(); if (ImGui::Button("Autofill 720p", ImVec2(200, 52))) autofill(720);
+        ImGui::SameLine(); if (ImGui::Button("Autofill screen", ImVec2(200, 52))) autofill(0);
+    }
     ImGui::SameLine(); ImGui::TextUnformatted(status.c_str());
 }
 static std::atomic<bool> busy{false};
@@ -608,6 +638,12 @@ static void draw(HWND hwnd) {
         ImGui::TextDisabled("GAME FOLDER"); ImGui::TextWrapped("%s", root.u8string().c_str());
         if (ImGui::Button("Browse", ImVec2(220, 52))) pickFolder(hwnd);
         if (ImGui::Button("Rescan cars and tracks", ImVec2(220, 52))) refresh();
+        bool close = !keepOpen();
+        if (toggle("##close", &close)) {
+            std::error_code ec;
+            if (close) fs::remove(exeDir / "keep_open.txt", ec); else std::ofstream(exeDir / "keep_open.txt") << 1;
+        }
+        ImGui::SameLine(); ImGui::TextUnformatted("Close launcher while playing (saves RAM)");
     } else if (page == 8) {
         cspSettings();
     } else settingsPage(names[page]);
@@ -635,13 +671,23 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     CoInitialize(nullptr);
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     root = exeDir = fs::path(exe).parent_path();
     std::string saved; std::ifstream in(exeDir / "ac_path.txt");
     if (std::getline(in, saved) && !saved.empty()) root = fs::u8path(saved);
 
+    if (wcsstr(args, L"--run")) {  // start the game, wait, then reopen the launcher
+        HANDLE game = nullptr;
+        if (start(root / "acs.exe", L"", root, &game)) {
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+            WaitForSingleObject(game, INFINITE);
+            CloseHandle(game);
+        }
+        start(exe, L"", exeDir, nullptr);
+        return 0;
+    }
     WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ACLauncher";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&wc);
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"ACLauncher", WS_OVERLAPPEDWINDOW, 50, 50, 1100, 600, nullptr, nullptr, inst, nullptr);
