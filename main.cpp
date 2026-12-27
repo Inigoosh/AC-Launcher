@@ -4,6 +4,8 @@
 #include <shlobj.h>
 #include <wincodec.h>
 #include <wininet.h>
+#include <commdlg.h>
+#pragma comment(lib, "comdlg32")
 #include <atomic>
 #include <thread>
 #include "miniz.h"
@@ -419,7 +421,7 @@ static void installCsp(std::string version, fs::path game) {
     cspMB = 0; cspState = 1;
     bool ok = download("https://acstuff.club/patch/?get=" + version, tmp);
     if (ok) { cspState = 2; ok = unzip(tmp, game); }
-    if (ok) { fs::remove(game / "dwrite.dll.disabled", ec); wineOverride(); }
+    if (ok) { fs::remove(game / "dwrite.dll.disabled", ec); std::ofstream(game / "csp_version.txt") << version; wineOverride(); }
     fs::remove(tmp, ec);
     cspState = ok ? 3 : 4; busy = false;
 }
@@ -437,6 +439,70 @@ static std::string pretty(std::string s) {
 }
 struct Item { std::string key, val; };
 struct Section { std::string name; std::vector<Item> items; };
+static bool cspReload = false;
+static std::string cspVersion() {  // CSP's own manifest, else what this launcher installed
+    wchar_t buf[64] = L"";
+    GetPrivateProfileStringW(L"VERSION", L"SHADERS_PATCH", L"", buf, 64, (root / "extension/config/data_manifest.ini").c_str());
+    std::string v = fs::path(buf).u8string();
+    v = v.substr(0, v.find(';'));
+    v.erase(v.find_last_not_of(" \t") + 1);
+    if (v.empty()) { std::ifstream mark(root / "csp_version.txt"); std::getline(mark, v); }
+    return v.empty() ? "unknown" : v;
+}
+static std::wstring presetDialog(bool save) {
+    wchar_t file[MAX_PATH] = L"csp_settings.zip";
+    if (!save) file[0] = 0;
+    OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
+    o.lpstrFilter = L"ZIP\0*.zip\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.lpstrDefExt = L"zip";
+    o.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    return (save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o)) ? file : L"";
+}
+static std::string exportCsp() {
+    std::wstring to = presetDialog(true);
+    if (to.empty()) return "";
+    mz_zip_archive z = {};
+    if (!mz_zip_writer_init_heap(&z, 0, 0)) return "Export failed.";
+    std::error_code ec; int count = 0; bool ok = true;
+    for (fs::directory_iterator it(cfgDir() / "extension", ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".ini") continue;
+        std::ifstream in(it->path(), std::ios::binary);
+        std::string data((std::istreambuf_iterator<char>(in)), {});
+        ok = mz_zip_writer_add_mem(&z, it->path().filename().u8string().c_str(), data.data(), data.size(), MZ_DEFAULT_COMPRESSION) && ok;
+        count++;
+    }
+    void* mem = nullptr; size_t size = 0;
+    ok = ok && count && mz_zip_writer_finalize_heap_archive(&z, &mem, &size);
+    if (ok) { std::ofstream out(fs::path(to), std::ios::binary); out.write((const char*)mem, size); ok = out.good(); }
+    mz_free(mem); mz_zip_writer_end(&z);
+    if (!count) return "Nothing to export: you haven't changed any CSP setting.";
+    return ok ? "Exported " + std::to_string(count) + " files." : "Export failed.";
+}
+static std::string importCsp() {
+    std::wstring from = presetDialog(false);
+    if (from.empty()) return "";
+    FILE* in = _wfopen(from.c_str(), L"rb");
+    if (!in) return "Could not open the file.";
+    mz_zip_archive z = {}; int count = 0;
+    if (mz_zip_reader_init_cfile(&z, in, 0, 0)) {
+        std::error_code ec; fs::path dir = cfgDir() / "extension";
+        fs::create_directories(dir, ec);
+        for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
+            mz_zip_archive_file_stat st;
+            if (!mz_zip_reader_file_stat(&z, i, &st)) continue;
+            std::string n = st.m_filename;  // only plain .ini names, no folders
+            if (n.size() < 5 || n.find_first_of("/\\:") != std::string::npos || _stricmp(n.c_str() + n.size() - 4, ".ini")) continue;
+            fs::path to = dir / fs::u8path(n), bak = to; bak += ".bak";
+            fs::copy_file(to, bak, fs::copy_options::overwrite_existing, ec);
+            FILE* out = _wfopen(to.c_str(), L"wb");
+            if (out && mz_zip_reader_extract_to_cfile(&z, i, out, 0)) count++;
+            if (out) fclose(out);
+        }
+        mz_zip_reader_end(&z);
+    }
+    fclose(in);
+    cspReload = true;
+    return count ? "Imported " + std::to_string(count) + " files." : "No CSP settings found in that ZIP.";
+}
 static void cspSettings() {  // group on the left, one section at a time, two columns
     static std::string file;
     static std::vector<Section> secs;
@@ -444,19 +510,39 @@ static void cspSettings() {  // group on the left, one section at a time, two co
     static fs::path loadedFrom;
     fs::path defs = root / "extension/config", mine = cfgDir() / "extension";
     std::error_code ec;
-    if (loadedFrom != defs) { loadedFrom = defs; file.clear(); secs.clear(); }
+    if (loadedFrom != defs || cspReload) { cspReload = false; loadedFrom = defs; file.clear(); secs.clear(); }
     heading("CSP Settings");
+    static std::string note;
+    ImGui::TextDisabled("CSP %s", cspVersion().c_str());
+    ImGui::SameLine(); if (ImGui::Button("Import")) note = importCsp();
+    ImGui::SameLine(); if (ImGui::Button("Export")) note = exportCsp();
+    ImGui::SameLine(); ImGui::TextUnformatted(note.c_str());
     List files;
     for (fs::directory_iterator it(defs, ec), end; !ec && it != end; it.increment(ec))
         if (it->path().extension() == ".ini") files.push_back(it->path().filename().u8string());
     std::sort(files.begin(), files.end());
     std::string picked;
-    ImGui::BeginChild("groups", ImVec2(240, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("groups", ImVec2(300, 0), ImGuiChildFlags_Borders);
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
         ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-    for (auto& f : files)
-        if (ImGui::Selectable(pretty(f.substr(0, f.size() - 4)).c_str(), f == file, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) picked = f;
+    for (auto& f : files) {
+        ImGui::PushID(f.c_str());
+        wchar_t def[16], now[16];
+        GetPrivateProfileStringW(L"BASIC", L"ENABLED", L"", def, 16, (defs / fs::u8path(f)).c_str());
+        if (def[0] == L'0' || def[0] == L'1') {
+            GetPrivateProfileStringW(L"BASIC", L"ENABLED", def, now, 16, (mine / fs::u8path(f)).c_str());
+            bool on = now[0] == L'1';
+            if (ImGui::Checkbox("##on", &on)) {
+                fs::create_directories(mine, ec);
+                WritePrivateProfileStringW(L"BASIC", L"ENABLED", on ? L"1" : L"0", (mine / fs::u8path(f)).c_str());
+                if (f == file) picked = f;  // reload the open group
+            }
+        } else ImGui::Dummy(ImVec2(ImGui::GetFrameHeight(), 0));
+        ImGui::SameLine();
+        if (ImGui::Selectable(pretty(f.substr(0, f.size() - 4)).c_str(), f == file, 0, ImVec2(0, 40)) && io.MouseDragMaxDistanceSqr[0] < 100) picked = f;
+        ImGui::PopID();
+    }
     ImGui::EndChild();
     if (file.empty() && picked.empty() && !files.empty()) picked = files[0];
     if (!picked.empty()) {
@@ -504,7 +590,7 @@ static void cspSettings() {  // group on the left, one section at a time, two co
                 bool changed = false;
                 if (it.val == "0" || it.val == "1") {
                     bool on = it.val == "1";
-                    if (toggle("##v", &on)) { it.val = on ? "1" : "0"; changed = true; }
+                    if (ImGui::Checkbox("##v", &on)) { it.val = on ? "1" : "0"; changed = true; }
                 } else {
                     char b[256]; std::snprintf(b, sizeof(b), "%s", it.val.c_str());
                     ImGui::SetNextItemWidth(-1);
@@ -553,6 +639,7 @@ static void cspPage() {
         status = ec ? "Close the game and try again." : "";
     }
     ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP active" : "CSP not active (vanilla)");
+    ImGui::Text("Installed version: %s", cspVersion().c_str());
     static std::string fix;
     ImGui::TextDisabled("FIX FOR NEWER PROTON (experimental, not needed on 9.0 ARM64EC)");
     if (ImGui::Button("Install fix", ImVec2(200, 40))) fix = installFix(root);
