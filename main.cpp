@@ -13,6 +13,7 @@
 #pragma comment(lib, "windowscodecs")
 #include <algorithm>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -393,57 +394,104 @@ static void installCsp(std::string version, fs::path game) {
     cspState = ok ? 3 : 4; busy = false;
 }
 #include "pdbfix.h"
-static void cspSettings() {
+static bool cspInstalled() {
+    std::error_code ec;
+    return !busy && (fs::exists(root / "dwrite.dll", ec) || fs::exists(root / "dwrite.dll.disabled", ec))
+        && fs::exists(root / "extension/config", ec);
+}
+static std::string pretty(std::string s) {
+    for (auto& ch : s) if (ch == '_') ch = ' ';
+    for (size_t i = 1; i < s.size(); i++) s[i] = (char)std::tolower((unsigned char)s[i]);
+    if (!s.empty()) s[0] = (char)std::toupper((unsigned char)s[0]);
+    return s;
+}
+struct Item { std::string key, val; };
+struct Section { std::string name; std::vector<Item> items; };
+static void cspSettings() {  // group on the left, one section at a time, two columns
     static std::string file;
-    static std::vector<std::pair<std::string, std::string>> keys;  // "[section]" rows have an empty value
-    static std::vector<std::string> values;
+    static std::vector<Section> secs;
+    static size_t cur = 0;
+    static fs::path loadedFrom;
     fs::path defs = root / "extension/config", mine = cfgDir() / "extension";
     std::error_code ec;
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##file", file.empty() ? "Choose a CSP settings group" : file.c_str())) {
-        for (fs::directory_iterator it(defs, ec), end; !ec && it != end; it.increment(ec)) {
-            if (it->path().extension() != ".ini") continue;
-            std::string name = it->path().filename().u8string();
-            if (!ImGui::Selectable(name.c_str(), name == file, 0, ImVec2(0, 30))) continue;
-            file = name; keys.clear(); values.clear();
-            std::ifstream in(it->path()); std::string line, sec;
-            while (std::getline(in, line)) {
-                line = line.substr(0, line.find(';'));
-                line.erase(line.find_last_not_of(" \t\r") + 1);
-                if (line.size() > 2 && line[0] == '[') { sec = line.substr(1, line.find(']') - 1); keys.push_back({ sec, "" }); values.push_back(""); continue; }
-                size_t eq = line.find('=');
-                if (sec.empty() || eq == std::string::npos) continue;
-                std::string key = line.substr(0, eq);
-                wchar_t buf[512];
-                GetPrivateProfileStringW(wide(sec.c_str()).c_str(), wide(key.c_str()).c_str(), wide(line.substr(eq + 1).c_str()).c_str(),
-                    buf, 512, (mine / fs::u8path(file)).c_str());
-                std::string v = fs::path(buf).u8string();
-                keys.push_back({ sec, key }); values.push_back(v.substr(0, v.find(';')));
-            }
+    if (loadedFrom != defs) { loadedFrom = defs; file.clear(); secs.clear(); }
+    heading("CSP Settings");
+    List files;
+    for (fs::directory_iterator it(defs, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".ini") files.push_back(it->path().filename().u8string());
+    std::sort(files.begin(), files.end());
+    std::string picked;
+    ImGui::BeginChild("groups", ImVec2(240, 0), ImGuiChildFlags_Borders);
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
+        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+    for (auto& f : files)
+        if (ImGui::Selectable(pretty(f.substr(0, f.size() - 4)).c_str(), f == file, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) picked = f;
+    ImGui::EndChild();
+    if (file.empty() && picked.empty() && !files.empty()) picked = files[0];
+    if (!picked.empty()) {
+        file = picked; secs.clear(); cur = 0;
+        std::ifstream in(defs / fs::u8path(file)); std::string line;
+        while (std::getline(in, line)) {
+            line = line.substr(0, line.find(';'));
+            line.erase(line.find_last_not_of(" \t\r") + 1);
+            if (line.size() > 2 && line[0] == '[') { secs.push_back({ line.substr(1, line.find(']') - 1), {} }); continue; }
+            size_t eq = line.find('=');
+            if (secs.empty() || eq == std::string::npos) continue;
+            std::string key = line.substr(0, eq);
+            wchar_t buf[512];
+            GetPrivateProfileStringW(wide(secs.back().name.c_str()).c_str(), wide(key.c_str()).c_str(),
+                wide(line.substr(eq + 1).c_str()).c_str(), buf, 512, (mine / fs::u8path(file)).c_str());
+            std::string v = fs::path(buf).u8string();
+            secs.back().items.push_back({ key, v.substr(0, v.find(';')) });
         }
-        ImGui::EndCombo();
+        secs.erase(std::remove_if(secs.begin(), secs.end(), [](const Section& s) { return s.items.empty(); }), secs.end());
     }
-    ImGui::BeginChild("csprows", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    for (size_t i = 0; i < keys.size(); i++) {
-        if (keys[i].second.empty()) { ImGui::SeparatorText(keys[i].first.c_str()); continue; }
-        ImGui::PushID((int)i);
-        ImGui::TextUnformatted(keys[i].second.c_str()); ImGui::SameLine(ImGui::GetWindowWidth() * 0.6f);
-        bool changed = false;
-        if (values[i] == "0" || values[i] == "1") {
-            bool on = values[i] == "1";
-            if (toggle("##v", &on)) { values[i] = on ? "1" : "0"; changed = true; }
-        } else {
-            char b[256]; std::snprintf(b, sizeof(b), "%s", values[i].c_str());
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::InputText("##v", b, sizeof(b))) values[i] = b;
-            changed = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SameLine();
+    ImGui::BeginChild("right");
+    if (secs.empty()) ImGui::TextUnformatted("Nothing to change in this group.");
+    else {
+        if (ImGui::Button("<", ImVec2(60, 0))) cur = (cur + secs.size() - 1) % secs.size();
+        ImGui::SameLine(); ImGui::SetNextItemWidth(-70);
+        if (ImGui::BeginCombo("##sec", pretty(secs[cur].name).c_str())) {
+            for (size_t i = 0; i < secs.size(); i++) {
+                ImGui::PushID((int)i);
+                if (ImGui::Selectable(pretty(secs[i].name).c_str(), i == cur, 0, ImVec2(0, 34))) cur = i;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
         }
-        if (changed) {  // saved straight away, to your own override file
-            fs::create_directories(mine, ec);
-            WritePrivateProfileStringW(wide(keys[i].first.c_str()).c_str(), wide(keys[i].second.c_str()).c_str(),
-                wide(values[i].c_str()).c_str(), (mine / fs::u8path(file)).c_str());
+        ImGui::SameLine();
+        if (ImGui::Button(">", ImVec2(60, 0))) cur = (cur + 1) % secs.size();
+        ImGui::BeginChild("rows", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        Section& sec = secs[cur];
+        if (ImGui::BeginTable("t", 2, ImGuiTableFlags_SizingStretchSame)) {
+            for (size_t i = 0; i < sec.items.size(); i++) {
+                Item& it = sec.items[i];
+                ImGui::TableNextColumn();
+                ImGui::PushID((int)(cur * 1000 + i));
+                ImGui::TextWrapped("%s", pretty(it.key).c_str());
+                bool changed = false;
+                if (it.val == "0" || it.val == "1") {
+                    bool on = it.val == "1";
+                    if (toggle("##v", &on)) { it.val = on ? "1" : "0"; changed = true; }
+                } else {
+                    char b[256]; std::snprintf(b, sizeof(b), "%s", it.val.c_str());
+                    ImGui::SetNextItemWidth(-1);
+                    if (ImGui::InputText("##v", b, sizeof(b))) it.val = b;
+                    changed = ImGui::IsItemDeactivatedAfterEdit();
+                }
+                if (changed) {  // saved straight away, to your own override file
+                    fs::create_directories(mine, ec);
+                    WritePrivateProfileStringW(wide(sec.name.c_str()).c_str(), wide(it.key.c_str()).c_str(),
+                        wide(it.val.c_str()).c_str(), (mine / fs::u8path(file)).c_str());
+                }
+                ImGui::Spacing();
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
         }
-        ImGui::PopID();
+        ImGui::EndChild();
     }
     ImGui::EndChild();
 }
@@ -481,7 +529,6 @@ static void cspPage() {
     ImGui::SameLine();
     if (ImGui::Button("Undo fix", ImVec2(200, 40))) fix = removeFix(root);
     ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
-    cspSettings();
 }
 static void icon(int i, ImVec2 c) {
     ImDrawList* d = ImGui::GetWindowDrawList(); ImU32 w = IM_COL32_WHITE; float x = c.x, y = c.y;
@@ -499,11 +546,14 @@ static void draw(HWND hwnd) {
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
-    ImGui::BeginChild("nav", ImVec2(180, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("nav", ImVec2(200, 0), ImGuiChildFlags_Borders);
     heading("AC"); ImGui::TextDisabled("LAUNCHER");
-    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings" };
+    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings" };
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
-    for (int i = 0; i < 8; i++) {
+    bool hasCsp = cspInstalled();
+    if (page == 8 && !hasCsp) page = 6;
+    for (int i : { 0, 1, 2, 3, 4, 5, 6, 8, 7 }) {
+        if (i == 8 && !hasCsp) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
         bool on = page == i;
         if (on ? primary(names[i], ImVec2(-1, 46)) : ImGui::Button(names[i], ImVec2(-1, 46))) { page = i; loaded = -1; status.clear(); }
@@ -558,6 +608,8 @@ static void draw(HWND hwnd) {
         ImGui::TextDisabled("GAME FOLDER"); ImGui::TextWrapped("%s", root.u8string().c_str());
         if (ImGui::Button("Browse", ImVec2(220, 52))) pickFolder(hwnd);
         if (ImGui::Button("Rescan cars and tracks", ImVec2(220, 52))) refresh();
+    } else if (page == 8) {
+        cspSettings();
     } else settingsPage(names[page]);
     ImGui::EndChild();
     ImGui::End();
