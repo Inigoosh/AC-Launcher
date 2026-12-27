@@ -392,6 +392,7 @@ static void installCsp(std::string version, fs::path game) {
     fs::remove(tmp, ec);
     cspState = ok ? 3 : 4; busy = false;
 }
+#include "pdbfix.h"
 static void cspSettings() {
     static std::string file;
     static std::vector<std::pair<std::string, std::string>> keys;  // "[section]" rows have an empty value
@@ -474,6 +475,12 @@ static void cspPage() {
         status = ec ? "Close the game and try again." : "";
     }
     ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP active" : "CSP not active (vanilla)");
+    static std::string fix;
+    ImGui::TextDisabled("FIX FOR NEWER PROTON (experimental, not needed on 9.0 ARM64EC)");
+    if (ImGui::Button("Install fix", ImVec2(200, 40))) fix = installFix(root);
+    ImGui::SameLine();
+    if (ImGui::Button("Undo fix", ImVec2(200, 40))) fix = removeFix(root);
+    ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
     cspSettings();
 }
 static void icon(int i, ImVec2 c) {
