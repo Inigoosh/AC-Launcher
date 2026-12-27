@@ -212,7 +212,7 @@ static std::vector<Set> sets = {
     {4, "Vertical sync", "video.ini", "VIDEO", "VSYNC", 1, 0, 0, "0"},
     {4, "Anti-aliasing", "video.ini", "VIDEO", "AASAMPLES", 2, 0, 0, "2|1|4"},
     {4, "Anisotropic filtering", "video.ini", "VIDEO", "ANISOTROPIC", 2, 0, 0, "8|0|2|4|16"},
-    {4, "Shadow size", "video.ini", "VIDEO", "SHADOW_MAP_SIZE", 2, 0, 0, "1024|0|256|512|2048"},
+    {4, "Shadow size", "video.ini", "VIDEO", "SHADOW_MAP_SIZE", 2, 0, 0, "1024|-1|256|512|2048"},
     {4, "Refresh rate (Hz)", "video.ini", "VIDEO", "REFRESH", 2, 0, 0, "60|90|120|144"},
     {4, "World detail", "video.ini", "ASSETTOCORSA", "WORLD_DETAIL", 3, 0, 5, "3"},
     {4, "Smoke", "video.ini", "EFFECTS", "SMOKE", 3, 0, 5, "2"},
@@ -486,7 +486,7 @@ static void settingsPage(const char* title) {
         } else if (s.kind == 1) {
             bool on = s.val == "1";
             if (toggle("##v", &on)) { s.val = on ? "1" : "0"; s.touched = true; }
-        } else if (ImGui::BeginCombo("##v", s.val.c_str())) {
+        } else if (ImGui::BeginCombo("##v", std::string(s.key) == "SHADOW_MAP_SIZE" && s.val == "-1" ? "Off" : s.val.c_str())) {
             std::string all = s.def; size_t a = 0;
             if (std::string(s.key) == "FILTER") {  // list the filters installed in the game
                 std::error_code ec;
@@ -496,7 +496,7 @@ static void settingsPage(const char* title) {
             while (a < all.size()) {
                 size_t b = all.find('|', a); if (b == std::string::npos) b = all.size();
                 std::string o = all.substr(a, b - a);
-                if (ImGui::Selectable(o.c_str(), o == s.val, 0, ImVec2(0, 30))) { s.val = o; s.touched = true; }
+                if (ImGui::Selectable(std::string(s.key) == "SHADOW_MAP_SIZE" && o == "-1" ? "Off" : o.c_str(), o == s.val, 0, ImVec2(0, 30))) { s.val = o; s.touched = true; }
                 a = b + 1;
             }
             ImGui::EndCombo();
