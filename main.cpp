@@ -77,7 +77,28 @@ static bool start(const fs::path& exe, const std::wstring& args, const fs::path&
     if (process) *process = pi.hProcess; else CloseHandle(pi.hProcess);
     return true;
 }
+static int penalties = 1, hour = 12, ambient = 26, road = 32, grip = 95, opponents = 5, laps = 5;
+static std::string weather = "3_clear";
+static void saveChoices() {
+    std::ofstream(exeDir / "last.txt") << driver << "\n" << car << "\n" << skin << "\n" << track << "\n" << layout << "\n" << hotlap << "\n"
+        << penalties << " " << hour << " " << ambient << " " << road << " " << grip << " " << opponents << " " << laps << "\n" << weather << "\n";
+}
+static void loadChoices() {
+    std::ifstream in(exeDir / "last.txt");
+    std::string name, c, sk, t, l, mode;
+    if (!std::getline(in, name)) return;
+    std::snprintf(driver, sizeof(driver), "%s", name.c_str());
+    std::getline(in, c); std::getline(in, sk); std::getline(in, t); std::getline(in, l); std::getline(in, mode);
+    auto has = [](const List& list, const std::string& v) { return std::find(list.begin(), list.end(), v) != list.end(); };
+    if (has(cars, c)) { car = c; loadSkins(); if (has(skins, sk)) skin = sk; }
+    if (has(tracks, t)) { track = t; loadLayouts(); if (has(layouts, l)) layout = l; }
+    hotlap = std::clamp(std::atoi(mode.c_str()), 0, 4);
+    in >> penalties >> hour >> ambient >> road >> grip >> opponents >> laps >> std::ws;
+    if (in) std::getline(in, weather);
+    else { penalties = 1; hour = 12; ambient = 26; road = 32; grip = 95; opponents = 5; laps = 5; }
+}
 static void launch() {
+    saveChoices();
     std::error_code ec;
     if (!fs::exists(root / "acs.exe") || car.empty() || track.empty()) { status = "Pick the game folder, a car and a track."; return; }
     wchar_t docs[MAX_PATH];
@@ -92,10 +113,31 @@ static void launch() {
     for (int i = 1; i < 32; i++) WritePrivateProfileStringW((L"CAR_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
     for (int i = 1; i < 8; i++) WritePrivateProfileStringW((L"SESSION_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
     put(L"RACE", L"MODEL", car); put(L"RACE", L"SKIN", skin); put(L"RACE", L"TRACK", track);
-    put(L"RACE", L"CONFIG_TRACK", layout); put(L"RACE", L"CARS", "1");
+    put(L"RACE", L"CONFIG_TRACK", layout); 
     put(L"CAR_0", L"MODEL", "-"); put(L"CAR_0", L"SKIN", skin); put(L"CAR_0", L"DRIVER_NAME", driver);
-    put(L"SESSION_0", L"NAME", hotlap ? "Hot lap" : "Practice"); put(L"SESSION_0", L"TYPE", hotlap ? "4" : "1");
-    put(L"SESSION_0", L"DURATION_MINUTES", "60"); put(L"SESSION_0", L"SPAWN_SET", hotlap ? "HOTLAP_START" : "PIT");
+    static const char* names[] = { "Practice", "Hot lap", "Quick Race", "Drift", "Drag" };
+    static const char* types[] = { "1", "4", "3", "6", "7" };
+    put(L"SESSION_0", L"NAME", names[hotlap]); put(L"SESSION_0", L"TYPE", types[hotlap]);
+    put(L"SESSION_0", L"DURATION_MINUTES", hotlap == 2 || hotlap == 4 ? "0" : "60");
+    put(L"SESSION_0", L"SPAWN_SET", hotlap == 1 ? "HOTLAP_START" : hotlap == 2 || hotlap == 4 ? "START" : "PIT");
+    int rivals = hotlap == 2 ? opponents : hotlap == 4 ? 1 : 0;
+    put(L"RACE", L"CARS", std::to_string(rivals + 1));
+    for (int i = 1; i <= rivals; i++) {
+        std::wstring sec = L"CAR_" + std::to_wstring(i);
+        put(sec.c_str(), L"MODEL", car); put(sec.c_str(), L"SKIN", skin);
+        put(sec.c_str(), L"DRIVER_NAME", "AI " + std::to_string(i)); put(sec.c_str(), L"AI_LEVEL", "90");
+    }
+    if (hotlap == 2) {
+        put(L"RACE", L"RACE_LAPS", std::to_string(laps)); put(L"SESSION_0", L"LAPS", std::to_string(laps));
+        put(L"SESSION_0", L"STARTING_POSITION", std::to_string(rivals + 1));
+    }
+    if (hotlap == 4) put(L"SESSION_0", L"MATCHES", "3");
+    put(L"RACE", L"PENALTIES", penalties ? "1" : "0");
+    put(L"LIGHTING", L"SUN_ANGLE", std::to_string(-80 + (hour - 8) * 16));
+    put(L"WEATHER", L"NAME", weather);
+    put(L"TEMPERATURE", L"AMBIENT", std::to_string(ambient)); put(L"TEMPERATURE", L"ROAD", std::to_string(road));
+    put(L"DYNAMIC_TRACK", L"SESSION_START", std::to_string(grip)); put(L"DYNAMIC_TRACK", L"RANDOMNESS", "0");
+    put(L"DYNAMIC_TRACK", L"LAP_GAIN", "1"); put(L"DYNAMIC_TRACK", L"SESSION_TRANSFER", "100");
     if (!ok) { status = "Could not write race.ini."; return; }
     if (!fs::exists(root / "steam_appid.txt")) std::ofstream(root / "steam_appid.txt") << "244210";
     if (fs::exists(root / "dwrite.dll")) { wineOverride(); SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"dwrite=n,b"); }
@@ -355,14 +397,48 @@ static void autofill(int height) {  // height 0 means the full screen size
     }
     status = std::to_string(w) + "x" + std::to_string(h) + " filled in. Tap Apply.";
 }
+static std::string group(const Set& s) {  // which tab a setting belongs to; "" shows on every tab
+    std::string sec = s.sec, key = s.key;
+    if (s.page == 3) {
+        if (sec == "HEADER") return "";
+        if (s.kind == 4 || key == "XBOXBUTTON") return "Bindings";
+        if (key.rfind("MOUSE", 0) == 0 || key == "RUMBLE_INTENSITY") return "Mouse and rumble";
+        return "Steering";
+    }
+    if (s.page == 9) {
+        if (key == "ABS" || key == "TRACTION_CONTROL" || key == "STABILITY_CONTROL" || key == "IDEAL_LINE") return "Driving aids";
+        if (key.rfind("AUTO_", 0) == 0) return "Automation";
+        return "Damage and wear";
+    }
+    if (s.page == 4) {
+        if (sec == "POST_PROCESS" || sec == "SATURATION" || sec == "EFFECTS") return "Effects";
+        if (sec == "MIRROR" || sec == "CUBEMAP") return "Mirrors";
+        if (sec == "ASSETTOCORSA") return "View";
+        return "Display";
+    }
+    return "";
+}
 static void settingsPage(const char* title) {
     if (loaded != page) loadSets();
     heading(title);
-    int count = 0; for (auto& s : sets) if (visible(s)) count++;
+    static std::string tab[10];
+    List tabs;
+    for (auto& s : sets) if (visible(s)) {
+        std::string g = group(s);
+        if (!g.empty() && std::find(tabs.begin(), tabs.end(), g) == tabs.end()) tabs.push_back(g);
+    }
+    std::string& cur = tab[page];
+    if (!tabs.empty() && std::find(tabs.begin(), tabs.end(), cur) == tabs.end()) cur = tabs[0];
+    for (size_t i = 0; i < tabs.size(); i++) {
+        if (i) ImGui::SameLine();
+        if (cur == tabs[i] ? primary(tabs[i].c_str(), ImVec2(180, 40)) : ImGui::Button(tabs[i].c_str(), ImVec2(180, 40))) { cur = tabs[i]; waiting = nullptr; }
+    }
+    auto shown = [&](const Set& s) { return visible(s) && (group(s).empty() || group(s) == cur); };
+    int count = 0; for (auto& s : sets) if (shown(s)) count++;
     float w = (ImGui::GetContentRegionAvail().x - 10) / 2;
     int n = 0;
     ImGui::BeginChild("left", ImVec2(w, -70), ImGuiChildFlags_Borders);
-    for (auto& s : sets) if (visible(s)) {
+    for (auto& s : sets) if (shown(s)) {
         if (n++ == (count + 1) / 2) { ImGui::EndChild(); ImGui::SameLine(); ImGui::BeginChild("right", ImVec2(w, -70), ImGuiChildFlags_Borders); }
         ImGui::PushID(&s);
         ImGui::TextUnformatted(s.label);
@@ -711,6 +787,27 @@ static void icon(int i, ImVec2 c) {
     else if (i == 9) { d->AddCircle(c, 10, w, 0, 3); d->AddLine(ImVec2(x - 5, y), ImVec2(x - 1, y + 4), w, 3); d->AddLine(ImVec2(x - 1, y + 4), ImVec2(x + 6, y - 4), w, 3); }
     else { d->AddCircle(c, 7, w, 0, 4); d->AddCircleFilled(c, 2, w); }
 }
+static bool slant(const char* label, ImVec2 size, bool on, float scale = 1.0f) {  // slanted racing button
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool hit = ImGui::InvisibleButton(label, size);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    float k = size.y * 0.3f;
+    ImU32 col = on ? IM_COL32(224, 16, 42, 255) : ImGui::IsItemHovered() ? IM_COL32(52, 56, 70, 255) : IM_COL32(31, 33, 43, 255);
+    d->AddQuadFilled(ImVec2(p.x + k, p.y), ImVec2(p.x + size.x, p.y), ImVec2(p.x + size.x - k, p.y + size.y), ImVec2(p.x, p.y + size.y), col);
+    ImFont* font = ImGui::GetFont(); float fs = ImGui::GetFontSize() * scale;
+    const char* end = ImGui::FindRenderedTextEnd(label);
+    ImVec2 t = font->CalcTextSizeA(fs, FLT_MAX, 0, label, end);
+    d->AddText(font, fs, ImVec2(p.x + (size.x - t.x) / 2, p.y + (size.y - t.y) / 2), IM_COL32_WHITE, label, end);
+    return hit;
+}
+static void stripes(ImVec2 a, float w, float h) {  // diagonal red livery over the banner
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    float x = a.x + w * 0.46f, k = h * 0.45f;
+    d->AddQuadFilled(ImVec2(a.x, a.y), ImVec2(x + k, a.y), ImVec2(x, a.y + h), ImVec2(a.x, a.y + h), IM_COL32(10, 11, 15, 235));
+    const float bars[][2] = { {0, 22}, {32, 9}, {50, 4} };
+    for (auto& b : bars)
+        d->AddQuadFilled(ImVec2(x + k + b[0], a.y), ImVec2(x + k + b[0] + b[1], a.y), ImVec2(x + b[0] + b[1], a.y + h), ImVec2(x + b[0], a.y + h), IM_COL32(224, 16, 42, 255));
+}
 static void draw(HWND hwnd) {
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
@@ -737,14 +834,14 @@ static void draw(HWND hwnd) {
         fs::path exeHero = exeDir / "hero.jpg";
         ImVec2 start = ImGui::GetCursorPos();
         float full = ImGui::GetContentRegionAvail().x;
-        picture(fs::exists(exeHero) ? exeHero : carImage(), ImVec2(full, 260));
+        picture(fs::exists(exeHero) ? exeHero : carImage(), ImVec2(full, 200));
         ImVec2 after = ImGui::GetCursorPos(), a = ImGui::GetItemRectMin();
-        ImGui::GetWindowDrawList()->AddRectFilledMultiColor(a, ImVec2(a.x + full * 0.65f, a.y + 260),
-            IM_COL32(8, 9, 12, 240), IM_COL32(8, 9, 12, 0), IM_COL32(8, 9, 12, 0), IM_COL32(8, 9, 12, 240));
-        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 40)); heading("Welcome back, driver.");
-        ImGui::SetCursorPosX(start.x + 24); ImGui::TextUnformatted("Drive. Race. Repeat.");
-        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 150));
-        if (primary("LAUNCH GAME", ImVec2(260, 70))) launch();
+        stripes(a, full, 200);
+        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 16)); ImGui::TextDisabled("WELCOME BACK");
+        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 42)); heading(driver);
+        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 80)); ImGui::TextUnformatted("Drive. Race. Repeat.");
+        ImGui::SetCursorPos(ImVec2(start.x + 16, start.y + 116));
+        if (slant("LAUNCH  >>", ImVec2(300, 68), true, 1.5f)) launch();
         ImGui::SetCursorPos(after);
         auto card = [&](const char* id, const char* title, const std::string& name, const fs::path& img, int go) {
             ImGui::BeginChild(id, ImVec2(half, 120), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
@@ -754,6 +851,33 @@ static void draw(HWND hwnd) {
             ImGui::EndGroup(); ImGui::EndChild();
         };
         card("c", "Car", car, carImage(), 1); ImGui::SameLine(); card("t", "Track", track, trackImage(), 2);
+        ImGui::BeginChild("session", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        const char* modes[] = { "Practice", "Hot Lap", "Race", "Drift", "Drag" };
+        for (int i = 0; i < 5; i++) {
+            if (i) ImGui::SameLine();
+            if (slant(modes[i], ImVec2(124, 40), hotlap == i)) hotlap = i;
+        }
+        ImGui::SameLine(); bool pen = penalties != 0;
+        if (ImGui::Checkbox("Penalties", &pen)) penalties = pen;
+        if (ImGui::BeginTable("cond", 3, ImGuiTableFlags_SizingStretchSame)) {
+            auto slider = [](const char* label, const char* id, int* v, int lo, int hi, const char* fmt) {
+                ImGui::TableNextColumn(); ImGui::TextDisabled("%s", label);
+                ImGui::SetNextItemWidth(-1); ImGui::SliderInt(id, v, lo, hi, fmt);
+            };
+            slider("TIME", "##h", &hour, 8, 18, "%d:00");
+            slider("AIR TEMPERATURE", "##a", &ambient, 0, 40, "%d C");
+            slider("ROAD TEMPERATURE", "##r", &road, 0, 60, "%d C");
+            slider("TRACK GRIP", "##g", &grip, 80, 100, "%d%%");
+            if (hotlap == 2) { slider("AI CARS", "##o", &opponents, 1, 15, "%d"); slider("LAPS", "##l", &laps, 1, 30, "%d"); }
+            ImGui::TableNextColumn(); ImGui::TextDisabled("WEATHER");
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##w", weather.c_str())) {
+                for (auto& w : dirs(root / "content/weather")) if (ImGui::Selectable(w.c_str(), w == weather, 0, ImVec2(0, 30))) weather = w;
+                ImGui::EndCombo();
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
         ImGui::TextWrapped("%s", status.c_str());
     } else if (page == 1) {
         if (column("CARS", cars, car, half)) loadSkins();
@@ -762,13 +886,13 @@ static void draw(HWND hwnd) {
         combo("LIVERY", skins, skin);
         ImGui::TextDisabled("DRIVER");
         ImGui::SetNextItemWidth(-1); ImGui::InputText("##driver", driver, sizeof(driver));
+        if (ImGui::IsItemDeactivatedAfterEdit()) saveChoices();
         ImGui::EndChild();
     } else if (page == 2) {
         if (column("TRACKS", tracks, track, half)) loadLayouts();
         ImGui::SameLine(); ImGui::BeginChild("opt");
         picture(trackImage(), ImVec2(half, half * 0.5f));
         combo("LAYOUT", layouts, layout);
-        ImGui::RadioButton("Practice", &hotlap, 0); ImGui::SameLine(); ImGui::RadioButton("Hot lap", &hotlap, 1);
         ImGui::EndChild();
     } else if (page == 6) {
         cspPage();
@@ -851,6 +975,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     s.Colors[ImGuiCol_Header] = s.Colors[ImGuiCol_HeaderActive] = ImVec4(0.80f, 0.06f, 0.15f, 1);
     ImGui_ImplWin32_Init(hwnd); ImGui_ImplDX11_Init(dev, ctx);
     refresh();
+    loadChoices();
 
     int frames = 3; MSG msg = {};
     while (msg.message != WM_QUIT) {
@@ -866,6 +991,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         swap->Present(1, 0); frames--;
     }
+    saveChoices();
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     return 0;
 }
