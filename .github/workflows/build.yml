@@ -1,0 +1,13 @@
+name: build-exe
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git
+      - run: git clone --depth 1 --branch 3.0.2 https://github.com/richgel999/miniz.git
+      - run: cmake -B out -A x64
+      - run: cmake --build out --config Release
+      - uses: actions/upload-artifact@v4
+        with: { name: ACLauncher, path: out/Release/ACLauncher.exe }
