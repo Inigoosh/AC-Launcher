@@ -13,6 +13,7 @@
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "user32")
 #include <map>
+#include <list>
 #pragma comment(lib, "windowscodecs")
 #include <algorithm>
 #include <cstdio>
@@ -119,7 +120,7 @@ static const ImVec4 RED(0.88f, 0.06f, 0.16f, 1);
 static int page = 0, loaded = -1;
 struct Set { int page; const char* label; const char* file; const char* sec; const char* key; int kind; float lo, hi; const char* def; std::string val; bool touched; };
 // kind: 0 slider, 1 toggle, 2 choice (options in def, first is the default)
-static Set sets[] = {
+static std::vector<Set> sets = {
     {3, "Input method", "controls.ini", "HEADER", "INPUT_METHOD", 2, 0, 0, "KEYBOARD|X360|WHEEL"},
     {3, "Steering stick", "controls.ini", "X360", "STEER_THUMB", 2, 0, 0, "LEFT|RIGHT"},
     {3, "Steering gamma", "controls.ini", "X360", "STEER_GAMMA", 0, 1, 4, "2"},
@@ -169,6 +170,20 @@ static Set sets[] = {
     {4, "Hide arms", "video.ini", "ASSETTOCORSA", "HIDE_ARMS", 1, 0, 0, "0"},
     {4, "Hide steering wheel", "video.ini", "ASSETTOCORSA", "HIDE_STEER", 1, 0, 0, "0"},
     {4, "Lock steering animation", "video.ini", "ASSETTOCORSA", "LOCK_STEER", 1, 0, 0, "0"},
+    {9, "ABS (0 off, 1 factory, 2 on)", "assists.ini", "ASSISTS", "ABS", 2, 0, 0, "1|0|2"},
+    {9, "Traction control (0 off, 1 factory, 2 on)", "assists.ini", "ASSISTS", "TRACTION_CONTROL", 2, 0, 0, "1|0|2"},
+    {9, "Stability control", "assists.ini", "ASSISTS", "STABILITY_CONTROL", 3, 0, 100, "0"},
+    {9, "Automatic shifting", "assists.ini", "ASSISTS", "AUTO_SHIFTER", 1, 0, 0, "0"},
+    {9, "Automatic clutch", "assists.ini", "ASSISTS", "AUTO_CLUTCH", 1, 0, 0, "1"},
+    {9, "Automatic throttle blip", "assists.ini", "ASSISTS", "AUTO_BLIP", 1, 0, 0, "1"},
+    {9, "Automatic braking", "assists.ini", "ASSISTS", "AUTO_BRAKE", 1, 0, 0, "0"},
+    {9, "Ideal racing line", "assists.ini", "ASSISTS", "IDEAL_LINE", 1, 0, 0, "0"},
+    {9, "Visual damage", "assists.ini", "ASSISTS", "VISUALDAMAGE", 1, 0, 0, "1"},
+    {9, "Mechanical damage (%)", "assists.ini", "ASSISTS", "DAMAGE", 3, 0, 100, "100"},
+    {9, "Fuel consumption rate", "assists.ini", "ASSISTS", "FUEL_RATE", 0, 0, 5, "1"},
+    {9, "Tyre wear rate", "assists.ini", "ASSISTS", "TYRE_WEAR", 0, 0, 5, "1"},
+    {9, "Tyre blankets", "assists.ini", "ASSISTS", "TYRE_BLANKETS", 1, 0, 0, "0"},
+    {9, "Slipstream effect", "assists.ini", "ASSISTS", "SLIPSTREAM", 0, 0, 5, "1"},
     {5, "Master", "audio.ini", "LEVELS", "MASTER", 0, 0, 1, "1"},
     {5, "Engine", "audio.ini", "LEVELS", "ENGINE", 0, 0, 1, "1"},
     {5, "Tyres", "audio.ini", "LEVELS", "TYRES", 0, 0, 1, "1"},
@@ -185,6 +200,8 @@ static Set* waiting = nullptr;  // key binding that is listening
 static bool visible(const Set& s) {
     if (s.page != page) return false;
     if (page != 3 || std::string(s.sec) == "HEADER") return true;
+    if (std::string(s.key) == "XBOXBUTTON") return sets[0].val == "X360";
+    if (s.kind == 4) return sets[0].val == "KEYBOARD";
     if (sets[0].val != s.sec) return false;  // sets[0] is the input method
     std::string key = s.key;
     if (key == "MOUSE_SPEED" || key == "MOUSE_ACCELERATOR_BRAKE") {
@@ -192,7 +209,39 @@ static bool visible(const Set& s) {
     }
     return true;
 }
+static void addActions() {  // key and gamepad bindings, plus any others already in controls.ini
+    static bool done = false;
+    static std::list<std::string> text;  // keeps the strings alive
+    if (done) return;
+    done = true;
+    auto keep = [](const std::string& v) { text.push_back(v); return text.back().c_str(); };
+    static const char* actions[][3] = {
+        {"Gear up", "GEARUP", "-1"}, {"Gear down", "GEARDN", "-1"}, {"Handbrake", "HANDBRAKE", "-1"}, {"Headlights", "ACTION_HEADLIGHTS", "0x4C"},
+        {"Flash headlights", "ACTION_HEADLIGHTS_FLASH", "-1"}, {"Horn", "ACTION_HORN", "0x48"}, {"Change camera", "ACTION_CHANGE_CAMERA", "0x43"},
+        {"Look left", "GLANCELEFT", "-1"}, {"Look right", "GLANCERIGHT", "-1"}, {"Look back", "GLANCEBACK", "-1"}, {"Starter", "STARTER", "-1"},
+        {"DRS", "DRS", "-1"}, {"KERS", "KERS", "-1"}, {"Brake balance forward", "BALANCEUP", "-1"}, {"Brake balance back", "BALANCEDN", "-1"},
+        {"Celebrate", "ACTION_CELEBRATE", "-1"}, {"Hide damage", "HIDE_DAMAGE", "-1"} };
+    std::vector<std::string> have;
+    for (auto& a : actions) {
+        have.push_back(a[1]);
+        sets.push_back({3, keep(std::string(a[0]) + " key"), "controls.ini", a[1], "KEY", 4, 0, 0, a[2]});
+        sets.push_back({3, keep(std::string(a[0]) + " button"), "controls.ini", a[1], "XBOXBUTTON", 2, 0, 0,
+            "-1|A|B|X|Y|LSHOULDER|RSHOULDER|DPAD_UP|DPAD_DOWN|DPAD_LEFT|DPAD_RIGHT|BACK"});
+    }
+    static wchar_t names[8192];
+    fs::path ini = cfgDir() / "controls.ini";
+    GetPrivateProfileSectionNamesW(names, 8192, ini.c_str());
+    for (wchar_t* n = names; *n; n += wcslen(n) + 1) {
+        std::string sec = fs::path(n).u8string();
+        wchar_t v[32];
+        GetPrivateProfileStringW(n, L"KEY", L"", v, 32, ini.c_str());
+        if (!v[0] || std::find(have.begin(), have.end(), sec) != have.end()) continue;
+        const char* kept = keep(sec);
+        sets.push_back({3, kept, "controls.ini", kept, "KEY", 4, 0, 0, "-1"});
+    }
+}
 static void loadSets() {
+    if (page == 3) addActions();
     waiting = nullptr;
     for (auto& s : sets) if (s.page == page) {
         wchar_t buf[128];
@@ -329,8 +378,10 @@ static void settingsPage(const char* title) {
             LONG scan = (LONG)MapVirtualKeyW(code, MAPVK_VK_TO_VSC) << 16;
             if (code >= 0x21 && code <= 0x2E) scan |= 1 << 24;  // arrows, Home, End and so on
             GetKeyNameTextW(scan, name, 64);
-            std::string shown = waiting == &s ? "Press a key (Esc cancels)" : (name[0] ? fs::path(name).u8string() : s.val);
-            if (ImGui::Button(shown.c_str(), ImVec2(-1, 0))) waiting = &s;
+            std::string shown = waiting == &s ? "Press a key (Esc cancels)" : code < 0 ? "Not set" : (name[0] ? fs::path(name).u8string() : s.val);
+            if (ImGui::Button(shown.c_str(), ImVec2(ImGui::GetContentRegionAvail().x - 110, 0))) waiting = &s;
+            ImGui::SameLine();
+            if (ImGui::Button("Default", ImVec2(100, 0))) { s.val = s.def; s.touched = true; waiting = nullptr; }
         } else if (s.kind == 3) {
             int v = std::atoi(s.val.c_str());
             if (ImGui::SliderInt("##v", &v, (int)s.lo, (int)s.hi)) { s.val = std::to_string(v); s.touched = true; }
@@ -657,6 +708,7 @@ static void icon(int i, ImVec2 c) {
     else if (i == 4) { d->AddRect(ImVec2(x - 11, y - 8), ImVec2(x + 11, y + 6), w, 2, 0, 2); box(-5, 7, 5, 10); }
     else if (i == 5) { box(-10, -4, -4, 4); d->AddTriangleFilled(ImVec2(x - 6, y), ImVec2(x + 3, y - 10), ImVec2(x + 3, y + 10), w); box(7, -6, 9, 6); }
     else if (i == 6) for (int k = -1; k <= 1; k++) box(-10.0f, k * 7.0f - 2, 10.0f, k * 7.0f + 2);
+    else if (i == 9) { d->AddCircle(c, 10, w, 0, 3); d->AddLine(ImVec2(x - 5, y), ImVec2(x - 1, y + 4), w, 3); d->AddLine(ImVec2(x - 1, y + 4), ImVec2(x + 6, y - 4), w, 3); }
     else { d->AddCircle(c, 7, w, 0, 4); d->AddCircleFilled(c, 2, w); }
 }
 static void draw(HWND hwnd) {
@@ -665,11 +717,11 @@ static void draw(HWND hwnd) {
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
     ImGui::BeginChild("nav", ImVec2(200, 0), ImGuiChildFlags_Borders);
     heading("AC"); ImGui::TextDisabled("LAUNCHER");
-    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings" };
+    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists" };
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
-    for (int i : { 0, 1, 2, 3, 4, 5, 6, 8, 7 }) {
+    for (int i : { 0, 1, 2, 3, 9, 4, 5, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
         bool on = page == i;
