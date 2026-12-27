@@ -840,6 +840,120 @@ static void cspPage() {
     if (ImGui::Button("Undo fix", ImVec2(200, 40))) fix = removeFix(root);
     ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
 }
+static std::atomic<int> modState{0}, modDone{0};  // state: 1 installing, 2 done, 3 failed, 4 not recognised
+static void installMod(fs::path zip, fs::path game) {
+    FILE* in = _wfopen(zip.c_str(), L"rb");
+    mz_zip_archive z = {};
+    int result = 3;
+    if (in && mz_zip_reader_init_cfile(&z, in, 0, 0)) {
+        std::vector<std::string> names;
+        for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
+            mz_zip_archive_file_stat st;
+            std::string n = mz_zip_reader_file_stat(&z, i, &st) ? st.m_filename : "";
+            std::replace(n.begin(), n.end(), '\\', '/');
+            names.push_back(n);
+        }
+        // work out which folder inside the ZIP maps to where in the game
+        std::string cut, add; bool known = false;
+        for (auto& n : names) {
+            std::string p = "/" + n;
+            for (const char* top : { "/content/", "/apps/", "/extension/", "/system/" }) {
+                size_t at = p.find(top);
+                if (!known && at != std::string::npos) { cut = n.substr(0, at); known = true; }
+            }
+        }
+        for (auto& n : names) {
+            if (known) break;
+            size_t slash = n.rfind('/');
+            std::string dir = slash == std::string::npos ? "" : n.substr(0, slash), file = n.substr(slash + 1);
+            size_t up = dir.rfind('/');
+            std::string folder = dir.substr(up + 1), parent = up == std::string::npos ? "" : dir.substr(0, up + 1);
+            if (folder.empty()) continue;
+            auto ui = dir.find("/ui");
+            if (file == "ui_car.json" && ui != std::string::npos) { add = "content/cars/"; size_t s = dir.rfind('/', ui - 1); cut = s == std::string::npos ? "" : dir.substr(0, s + 1); known = true; }
+            else if (file == "ui_track.json" && ui != std::string::npos) { add = "content/tracks/"; size_t s = dir.rfind('/', ui - 1); cut = s == std::string::npos ? "" : dir.substr(0, s + 1); known = true; }
+            else if (file == folder + ".py") { add = "apps/python/"; cut = parent; known = true; }
+            else if (file == folder + ".lua") { add = "apps/lua/"; cut = parent; known = true; }
+        }
+        if (!known) result = 4;
+        else {
+            result = 2;
+            for (mz_uint i = 0; i < names.size(); i++) {
+                const std::string& n = names[i];
+                if (n.size() <= cut.size() || n.compare(0, cut.size(), cut) || n.back() == '/') continue;
+                std::string rel = add + n.substr(cut.size());
+                if (rel[0] == '/' || rel.find("..") != std::string::npos || rel.find(':') != std::string::npos) continue;
+                fs::path to = game / fs::u8path(rel); std::error_code ec;
+                fs::create_directories(to.parent_path(), ec);
+                FILE* out = _wfopen(to.c_str(), L"wb");
+                if (!out || !mz_zip_reader_extract_to_cfile(&z, i, out, 0)) result = 3;
+                if (out) fclose(out);
+                modDone = (int)(100 * (i + 1) / names.size());
+            }
+        }
+        mz_zip_reader_end(&z);
+    }
+    if (in) fclose(in);
+    modState = result; busy = false;
+}
+static void installBar() {  // upper right corner of every page
+    const char* text[] = { "", "Installing", "Installed. Restart the launcher to list new cars or tracks.", "Install failed.", "This ZIP layout wasn't recognised." };
+    if (modState == 1) ImGui::Text("Installing: %d%%", (int)modDone); else ImGui::TextUnformatted(text[modState]);
+    ImGui::SameLine(ImGui::GetWindowWidth() - 210);
+    ImGui::BeginDisabled(busy);
+    if (primary("+ Install mod", ImVec2(200, 36))) {
+        wchar_t file[MAX_PATH] = L"";
+        OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
+        o.lpstrFilter = L"ZIP\0*.zip\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH;
+        o.Flags = OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
+        std::error_code ec;
+        if (GetOpenFileNameW(&o) && fs::exists(root / "acs.exe", ec) &&
+            MessageBoxW(o.hwndOwner, L"Install into the game folder? Files with the same name are replaced.", L"Install mod", MB_YESNO) == IDYES) {
+            busy = true; modDone = 0; modState = 1;
+            std::thread(installMod, fs::path(file), root).detach();
+        }
+    }
+    ImGui::EndDisabled();
+}
+static void appsPage() {
+    static int tab = 0;
+    heading("Apps");
+    for (int i = 0; i < 2; i++) {
+        if (i) ImGui::SameLine();
+        const char* label = i ? "Python apps" : "Lua apps";
+        if (tab == i ? primary(label, ImVec2(180, 40)) : ImGui::Button(label, ImVec2(180, 40))) tab = i;
+    }
+    std::error_code ec;
+    ImGui::BeginChild("apps", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    if (tab == 0) {  // Lua apps: a disabled one is moved aside
+        fs::path on = root / "apps/lua", off = root / "apps/lua_disabled";
+        List enabled = dirs(on), all = enabled, disabled = dirs(off);
+        all.insert(all.end(), disabled.begin(), disabled.end());
+        std::sort(all.begin(), all.end());
+        for (auto& a : all) {
+            bool active = std::find(enabled.begin(), enabled.end(), a) != enabled.end();
+            if (ImGui::Checkbox(a.c_str(), &active)) {
+                fs::create_directories(active ? on : off, ec);
+                fs::rename((active ? off : on) / fs::u8path(a), (active ? on : off) / fs::u8path(a), ec);
+            }
+        }
+        if (all.empty()) ImGui::TextUnformatted("No Lua apps installed.");
+    } else {  // Python apps: switched in python.ini
+        fs::path ini = cfgDir() / "python.ini";
+        List all = dirs(root / "apps/python");
+        for (auto& a : all) {
+            std::string sec = a;
+            for (auto& c : sec) c = (char)std::toupper((unsigned char)c);
+            bool active = GetPrivateProfileIntW(wide(sec.c_str()).c_str(), L"ACTIVE", 0, ini.c_str()) != 0;
+            if (ImGui::Checkbox(a.c_str(), &active)) {
+                fs::create_directories(ini.parent_path(), ec);
+                WritePrivateProfileStringW(wide(sec.c_str()).c_str(), L"ACTIVE", active ? L"1" : L"0", ini.c_str());
+            }
+        }
+        if (all.empty()) ImGui::TextUnformatted("No Python apps installed.");
+    }
+    ImGui::EndChild();
+}
 static void icon(int i, ImVec2 c) {
     ImDrawList* d = ImGui::GetWindowDrawList(); ImU32 w = IM_COL32_WHITE; float x = c.x, y = c.y;
     auto box = [&](float a, float b, float e, float f) { d->AddRectFilled(ImVec2(x + a, y + b), ImVec2(x + e, y + f), w, 2); };
@@ -850,6 +964,7 @@ static void icon(int i, ImVec2 c) {
     else if (i == 4) { d->AddRect(ImVec2(x - 11, y - 8), ImVec2(x + 11, y + 6), w, 2, 0, 2); box(-5, 7, 5, 10); }
     else if (i == 5) { box(-10, -4, -4, 4); d->AddTriangleFilled(ImVec2(x - 6, y), ImVec2(x + 3, y - 10), ImVec2(x + 3, y + 10), w); box(7, -6, 9, 6); }
     else if (i == 6) for (int k = -1; k <= 1; k++) box(-10.0f, k * 7.0f - 2, 10.0f, k * 7.0f + 2);
+    else if (i == 10) { box(-10, -10, -2, -2); box(2, -10, 10, -2); box(-10, 2, -2, 10); box(2, 2, 10, 10); }
     else if (i == 9) { d->AddCircle(c, 10, w, 0, 3); d->AddLine(ImVec2(x - 5, y), ImVec2(x - 1, y + 4), w, 3); d->AddLine(ImVec2(x - 1, y + 4), ImVec2(x + 6, y - 4), w, 3); }
     else { d->AddCircle(c, 7, w, 0, 4); d->AddCircleFilled(c, 2, w); }
 }
@@ -880,11 +995,11 @@ static void draw(HWND hwnd) {
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
     ImGui::BeginChild("nav", ImVec2(200, 0), ImGuiChildFlags_Borders);
     heading("AC"); ImGui::TextDisabled("LAUNCHER");
-    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists" };
+    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Apps" };
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
-    for (int i : { 0, 1, 2, 3, 9, 4, 5, 6, 8, 7 }) {
+    for (int i : { 0, 1, 2, 3, 9, 4, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
         bool on = page == i;
@@ -895,6 +1010,7 @@ static void draw(HWND hwnd) {
     ImGui::EndChild();
     ImGui::SameLine();
     ImGui::BeginChild("body");
+    installBar();
     float half = (ImGui::GetContentRegionAvail().x - 10) / 2;
     if (page == 0) {
         fs::path exeHero = exeDir / "hero.jpg";
@@ -982,6 +1098,8 @@ static void draw(HWND hwnd) {
             if (close) fs::remove(exeDir / "keep_open.txt", ec); else std::ofstream(exeDir / "keep_open.txt") << 1;
         }
         ImGui::SameLine(); ImGui::TextUnformatted("Close launcher while playing (saves RAM)");
+    } else if (page == 10) {
+        appsPage();
     } else if (page == 8) {
         cspSettings();
     } else settingsPage(names[page]);
@@ -1059,7 +1177,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
         if (msg.message == WM_QUIT || !rtv) { frames = 0; continue; }
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         draw(hwnd);
-        if (busy) frames = 2;  // keep progress moving
+        if (busy || modState == 1) frames = 2;  // keep progress moving
         ImGui::Render();
         const float bg[4] = { 0.06f, 0.07f, 0.08f, 1 };
         ctx->OMSetRenderTargets(1, &rtv, nullptr); ctx->ClearRenderTargetView(rtv, bg);
