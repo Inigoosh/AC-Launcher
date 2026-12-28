@@ -228,9 +228,9 @@ static std::vector<Set> sets = {
     {4, "PP filter", "video.ini", "POST_PROCESS", "FILTER", 2, 0, 0, "default"},
     {4, "HQ mirrors", "video.ini", "MIRROR", "HQ", 1, 0, 0, "0"},
     {4, "Mirror resolution", "video.ini", "MIRROR", "SIZE", 2, 0, 0, "512|0|256|1024"},
-    {4, "Reflection resolution", "video.ini", "CUBEMAP", "SIZE", 2, 0, 0, "512|0|256|1024|2048"},
+    {4, "Reflection resolution", "video.ini", "CUBEMAP", "SIZE", 5, 0, 0, "512"},
     {4, "Reflection faces per frame", "video.ini", "CUBEMAP", "FACES_PER_FRAME", 3, 0, 6, "1"},
-    {4, "Reflection distance (m)", "video.ini", "CUBEMAP", "FARPLANE", 3, 0, 1000, "500"},
+    {4, "Reflection distance (m)", "video.ini", "CUBEMAP", "FARPLANE", 5, 0, 1000, "256"},
     {4, "Hide arms", "video.ini", "ASSETTOCORSA", "HIDE_ARMS", 1, 0, 0, "0"},
     {4, "Hide steering wheel", "video.ini", "ASSETTOCORSA", "HIDE_STEER", 1, 0, 0, "0"},
     {4, "Lock steering animation", "video.ini", "ASSETTOCORSA", "LOCK_STEER", 1, 0, 0, "0"},
@@ -319,6 +319,29 @@ static void loadSets() {
     }
     loaded = page;
 }
+static bool shadowBias(bool off) {  // false if there was nothing to change
+    std::error_code ec;
+    fs::path ini = root / "system/cfg/graphics.ini", bak = root / "system/cfg/graphics.ini.shadowbak";
+    if (!off) {
+        if (!fs::exists(bak, ec)) return true;
+        fs::copy_file(bak, ini, fs::copy_options::overwrite_existing, ec);
+        if (!ec) fs::remove(bak, ec);
+        return !ec;
+    }
+    std::ifstream in(ini); std::string line, out; bool found = false;
+    while (std::getline(in, line)) {
+        if (line.rfind("SHADOW_MAP_BIAS", 0) == 0 && line.find('=') != std::string::npos) {
+            line = line.substr(0, line.find('=')) + "=1.000000"; found = true;
+        }
+        out += line + "\n";
+    }
+    in.close();
+    if (!found) return false;
+    if (!fs::exists(bak, ec)) fs::copy_file(ini, bak, ec);
+    if (ec) return false;
+    std::ofstream o(ini); o << out;
+    return o.good();
+}
 static void apply() {
     std::error_code ec;
     fs::path dir = cfgDir();
@@ -333,6 +356,8 @@ static void apply() {
     for (auto& s : sets) if (s.page == page && s.touched && std::string(s.key) == "REFRESH")
         ok = WritePrivateProfileStringW(L"REFRESH", L"VALUE", wide(s.val.c_str()).c_str(), (dir / s.file).c_str()) && ok;
     status = ok ? "Saved." : "Could not save.";
+    if (ok && page == 4) for (auto& s : sets) if (std::string(s.key) == "SHADOW_MAP_SIZE" && !shadowBias(s.val == "-1"))
+        status = "Saved, but graphics.ini could not be changed.";
     loaded = -1;
 }
 static void heading(const char* t) { ImGui::SetWindowFontScale(1.6f); ImGui::TextUnformatted(t); ImGui::SetWindowFontScale(1); }
@@ -480,6 +505,9 @@ static void settingsPage(const char* title) {
             if (ImGui::Button(shown.c_str(), ImVec2(ImGui::GetContentRegionAvail().x - 110, 0))) waiting = &s;
             ImGui::SameLine();
             if (ImGui::Button("Default", ImVec2(100, 0))) { s.val = s.def; s.touched = true; waiting = nullptr; }
+        } else if (s.kind == 5) {
+            char b[16]; std::snprintf(b, sizeof(b), "%s", s.val.c_str());
+            if (ImGui::InputText("##v", b, sizeof(b), ImGuiInputTextFlags_CharsDecimal)) { s.val = b; s.touched = true; }
         } else if (s.kind == 3) {
             int v = std::atoi(s.val.c_str());
             if (ImGui::SliderInt("##v", &v, (int)s.lo, (int)s.hi)) { s.val = std::to_string(v); s.touched = true; }
@@ -508,7 +536,6 @@ static void settingsPage(const char* title) {
     ImGui::SameLine();
     if (primary("Apply", ImVec2(200, 52))) apply();
     if (page == 4) {
-        ImGui::SameLine(); if (ImGui::Button("Autofill 720p", ImVec2(200, 52))) autofill(720);
         ImGui::SameLine(); if (ImGui::Button("Autofill screen", ImVec2(200, 52))) autofill(0);
     }
     ImGui::SameLine(); ImGui::TextUnformatted(status.c_str());
@@ -915,6 +942,45 @@ static void installBar() {  // upper right corner of every page
     }
     ImGui::EndDisabled();
 }
+static void appsPage() {
+    static int tab = 0;
+    heading("Apps");
+    for (int i = 0; i < 2; i++) {
+        if (i) ImGui::SameLine();
+        const char* label = i ? "Python apps" : "Lua apps";
+        if (tab == i ? primary(label, ImVec2(180, 40)) : ImGui::Button(label, ImVec2(180, 40))) tab = i;
+    }
+    std::error_code ec;
+    ImGui::BeginChild("apps", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    if (tab == 0) {  // Lua apps: a disabled one is moved aside
+        fs::path on = root / "apps/lua", off = root / "apps/lua_disabled";
+        List enabled = dirs(on), all = enabled, disabled = dirs(off);
+        all.insert(all.end(), disabled.begin(), disabled.end());
+        std::sort(all.begin(), all.end());
+        for (auto& a : all) {
+            bool active = std::find(enabled.begin(), enabled.end(), a) != enabled.end();
+            if (ImGui::Checkbox(a.c_str(), &active)) {
+                fs::create_directories(active ? on : off, ec);
+                fs::rename((active ? off : on) / fs::u8path(a), (active ? on : off) / fs::u8path(a), ec);
+            }
+        }
+        if (all.empty()) ImGui::TextUnformatted("No Lua apps installed.");
+    } else {  // Python apps: switched in python.ini
+        fs::path ini = cfgDir() / "python.ini";
+        List all = dirs(root / "apps/python");
+        for (auto& a : all) {
+            std::string sec = a;
+            for (auto& c : sec) c = (char)std::toupper((unsigned char)c);
+            bool active = GetPrivateProfileIntW(wide(sec.c_str()).c_str(), L"ACTIVE", 0, ini.c_str()) != 0;
+            if (ImGui::Checkbox(a.c_str(), &active)) {
+                fs::create_directories(ini.parent_path(), ec);
+                WritePrivateProfileStringW(wide(sec.c_str()).c_str(), L"ACTIVE", active ? L"1" : L"0", ini.c_str());
+            }
+        }
+        if (all.empty()) ImGui::TextUnformatted("No Python apps installed.");
+    }
+    ImGui::EndChild();
+}
 static std::wstring openFile(const wchar_t* filter) {
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
@@ -1064,11 +1130,11 @@ static void draw(HWND hwnd) {
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
     ImGui::BeginChild("nav", ImVec2(200, 0), ImGuiChildFlags_Borders);
     heading("AC"); ImGui::TextDisabled("LAUNCHER");
-    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Mods", "Garage", "Filters" };
+    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Apps", "Garage", "Filters" };
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
-    for (int i : { 0, 1, 2, 11, 3, 9, 4, 12, 5, 6, 8, 7 }) {
+    for (int i : { 0, 1, 2, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
         bool on = page == i;
@@ -1167,6 +1233,8 @@ static void draw(HWND hwnd) {
             if (close) fs::remove(exeDir / "keep_open.txt", ec); else std::ofstream(exeDir / "keep_open.txt") << 1;
         }
         ImGui::SameLine(); ImGui::TextUnformatted("Close launcher while playing (saves RAM)");
+    } else if (page == 10) {
+        appsPage();
     } else if (page == 11) {
         garagePage();
     } else if (page == 12) {
