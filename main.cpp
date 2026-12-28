@@ -138,6 +138,8 @@ static void launch() {
     };
     for (int i = 1; i < 32; i++) WritePrivateProfileStringW((L"CAR_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
     for (int i = 1; i < 8; i++) WritePrivateProfileStringW((L"SESSION_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
+    put(L"HEADER", L"VERSION", "2");
+    put(L"REMOTE", L"ACTIVE", "0"); put(L"REPLAY", L"ACTIVE", "0"); put(L"BENCHMARK", L"ACTIVE", "0");
     put(L"RACE", L"MODEL", car); put(L"RACE", L"SKIN", skin); put(L"RACE", L"TRACK", track);
     put(L"RACE", L"CONFIG_TRACK", layout); 
     put(L"CAR_0", L"MODEL", "-"); put(L"CAR_0", L"SKIN", skin); put(L"CAR_0", L"DRIVER_NAME", driver);
@@ -634,8 +636,9 @@ static std::string cspVersion() {  // CSP's own manifest, else what this launche
     if (v.empty()) { std::ifstream mark(root / "csp_version.txt"); std::getline(mark, v); }
     return v.empty() ? "unknown" : v;
 }
-static std::wstring presetDialog(bool save) {
-    wchar_t file[MAX_PATH] = L"csp_settings.zip";
+static std::wstring presetDialog(bool save, const wchar_t* suggest = L"csp_settings.zip") {
+    wchar_t file[MAX_PATH] = L"";
+    wcsncpy_s(file, suggest, _TRUNCATE);
     if (!save) file[0] = 0;
     OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
     o.lpstrFilter = L"ZIP\0*.zip\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.lpstrDefExt = L"zip";
@@ -1157,7 +1160,7 @@ static void garagePage() {
         }
         ImGui::SameLine();
         if (ImGui::Button("Export selected") && !chosen.empty()) {
-            std::wstring to = presetDialog(true);  // saved as a ZIP
+            std::wstring to = presetDialog(true, L"car_setup.zip");  // saved as a ZIP
             mz_zip_archive z = {};
             std::ifstream in(dir / fs::u8path(chosen), std::ios::binary);
             std::string data((std::istreambuf_iterator<char>(in)), {});
