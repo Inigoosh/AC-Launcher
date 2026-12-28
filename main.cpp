@@ -35,6 +35,7 @@ static ID3D11Device* dev; static ID3D11DeviceContext* ctx;
 static IDXGISwapChain* swap; static ID3D11RenderTargetView* rtv;
 static fs::path root, exeDir;
 static List cars, skins, tracks, layouts;
+static bool isScreen = false;  // true in the child that draws the launcher
 static std::string car, skin, track, layout, status;
 static char driver[64] = "Driver";
 static int hotlap = 0;
@@ -163,9 +164,8 @@ static void launch() {
     if (!ok) { status = "Could not write race.ini."; return; }
     if (!fs::exists(root / "steam_appid.txt")) std::ofstream(root / "steam_appid.txt") << "244210";
     if (fs::exists(root / "dwrite.dll")) { wineOverride(); SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"dwrite=n,b"); }
-    wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
-    if (!keepOpen() && !busy && start(self, L" --run", exeDir, nullptr)) TerminateProcess(GetCurrentProcess(), 0);  // frees the launcher's memory, without a shutdown that can hang
-    else if (start(root / "acs.exe", L"", root, nullptr)) status = "Starting game...";
+    if (isScreen && !keepOpen() && !busy) TerminateProcess(GetCurrentProcess(), 42);  // 42 means "start the game"
+    if (start(root / "acs.exe", L"", root, nullptr)) status = "Starting game...";
     else status = "Could not start acs.exe (error " + std::to_string(GetLastError()) + ").";
 }
 static bool column(const char* id, const List& items, std::string& sel, float w) {
@@ -248,6 +248,7 @@ static std::vector<Set> sets = {
     {9, "Tyre wear rate", "assists.ini", "ASSISTS", "TYRE_WEAR", 0, 0, 5, "1"},
     {9, "Tyre blankets", "assists.ini", "ASSISTS", "TYRE_BLANKETS", 1, 0, 0, "0"},
     {9, "Slipstream effect", "assists.ini", "ASSISTS", "SLIPSTREAM", 0, 0, 5, "1"},
+    {4, "Render distance (m)", "video.ini", "ASSETTOCORSA", "RENDER_DISTANCE", 5, 0, 0, ""},
     {5, "Master", "audio.ini", "LEVELS", "MASTER", 0, 0, 1, "1"},
     {5, "Engine", "audio.ini", "LEVELS", "ENGINE", 0, 0, 1, "1"},
     {5, "Tyres", "audio.ini", "LEVELS", "TYRES", 0, 0, 1, "1"},
@@ -868,13 +869,33 @@ static void cspPage() {
     ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
 }
 static std::atomic<int> modState{0}, modDone{0};  // state: 1 installing, 2 done, 3 failed, 4 not recognised
+static bool unpack(const fs::path& archive, const fs::path& to) {  // RAR and 7z go through 7z.exe
+    wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
+    fs::path tool = fs::path(self).parent_path() / "7z.exe";
+    std::wstring cmd = L"\"" + tool.wstring() + L"\" x -y -p- -o\"" + to.wstring() + L"\" \"" + archive.wstring() + L"\"";
+    STARTUPINFOW si = {}; si.cb = sizeof(si); PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(tool.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code == 0;
+}
 static void installMod(fs::path zip, fs::path game) {
-    FILE* in = _wfopen(zip.c_str(), L"rb");
+    std::wstring type = zip.extension().wstring();
+    for (auto& c : type) c = towlower(c);
+    bool isZip = type == L".zip";
+    fs::path temp = game / "_mod_temp";  // same drive as the game, so files can be moved quickly
+    std::error_code tec;
+    FILE* in = isZip ? _wfopen(zip.c_str(), L"rb") : nullptr;
     mz_zip_archive z = {};
     int result = 3;
-    if (in && mz_zip_reader_init_cfile(&z, in, 0, 0)) {
+    fs::remove_all(temp, tec);
+    bool opened = isZip ? in && mz_zip_reader_init_cfile(&z, in, 0, 0) : unpack(zip, temp);
+    if (opened) {
         std::vector<std::string> names;
-        for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
+        if (!isZip) for (fs::recursive_directory_iterator it(temp, tec), end; !tec && it != end; it.increment(tec))
+            if (it->is_regular_file(tec)) names.push_back(it->path().lexically_relative(temp).generic_u8string());
+        for (mz_uint i = 0; isZip && i < mz_zip_reader_get_num_files(&z); i++) {
             mz_zip_archive_file_stat st;
             std::string n = mz_zip_reader_file_stat(&z, i, &st) ? st.m_filename : "";
             std::replace(n.begin(), n.end(), '\\', '/');
@@ -929,19 +950,26 @@ static void installMod(fs::path zip, fs::path game) {
                 if (rel[0] == '/' || rel.find("..") != std::string::npos || rel.find(':') != std::string::npos) continue;
                 fs::path to = game / fs::u8path(rel); std::error_code ec;
                 fs::create_directories(to.parent_path(), ec);
-                FILE* out = _wfopen(to.c_str(), L"wb");
-                if (!out || !mz_zip_reader_extract_to_cfile(&z, i, out, 0)) result = 3;
-                if (out) fclose(out);
+                if (isZip) {
+                    FILE* out = _wfopen(to.c_str(), L"wb");
+                    if (!out || !mz_zip_reader_extract_to_cfile(&z, i, out, 0)) result = 3;
+                    if (out) fclose(out);
+                } else {
+                    fs::copy_file(temp / fs::u8path(n), to, fs::copy_options::overwrite_existing, ec);
+                    if (ec) result = 3;
+                    fs::remove(temp / fs::u8path(n), ec);  // frees space as it goes
+                }
                 modDone = (int)(100 * (i + 1) / names.size());
             }
         }
-        mz_zip_reader_end(&z);
+        if (isZip) mz_zip_reader_end(&z);
     }
     if (in) fclose(in);
+    fs::remove_all(temp, tec);
     modState = result; busy = false;
 }
 static void installBar() {  // upper right corner of every page
-    const char* text[] = { "", "Installing", "Installed.", "Install failed.", "This ZIP layout wasn't recognised." };
+    const char* text[] = { "", "Installing", "Installed.", "Install failed.", "This mod's folder layout wasn't recognised." };
     if (modState == 1) ImGui::Text("Installing: %d%%", (int)modDone); else ImGui::TextUnformatted(text[modState]);
     static int seen = 0;
     if (modState == 2 && seen != 2) { saveChoices(); refresh(); loadChoices(); }
@@ -951,7 +979,7 @@ static void installBar() {  // upper right corner of every page
     if (primary("+ Install mod", ImVec2(200, 36))) {
         wchar_t file[MAX_PATH] = L"";
         OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
-        o.lpstrFilter = L"ZIP\0*.zip\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH;
+        o.lpstrFilter = L"Mods (ZIP, RAR, 7z)\0*.zip;*.rar;*.7z\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH;
         o.Flags = OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
         std::error_code ec;
         if (GetOpenFileNameW(&o) && fs::exists(root / "acs.exe", ec) &&
@@ -1293,18 +1321,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     std::string saved; std::ifstream in(exeDir / "ac_path.txt");
     if (std::getline(in, saved) && !saved.empty()) root = fs::u8path(saved);
 
-    if (wcsstr(args, L"--run")) {  // start the game, wait, then reopen the launcher
+    isScreen = wcsstr(args, L"--ui") != nullptr;
+    // The first process stays alive (the container shortcut watches it) and only waits.
+    while (!isScreen) {
+        HANDLE child = nullptr;
+        if (!start(exe, L" --ui", exeDir, &child)) break;  // could not start a child: draw here instead
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+        WaitForSingleObject(child, INFINITE);
+        DWORD code = 0; GetExitCodeProcess(child, &code); CloseHandle(child);
+        if (code != 42) return 0;  // the launcher was closed
+        std::ifstream again(exeDir / "ac_path.txt"); std::string folder;
+        if (std::getline(again, folder) && !folder.empty()) root = fs::u8path(folder);
+        std::error_code ec;
+        if (fs::exists(root / "dwrite.dll", ec)) { wineOverride(); SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"dwrite=n,b"); }
         HANDLE game = nullptr;
-        if (start(root / "acs.exe", L"", root, &game)) {
-            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-            waitForGame(game);
-            CloseHandle(game);
-        }
-        start(exe, L"", exeDir, nullptr);
-        return 0;
+        if (start(root / "acs.exe", L"", root, &game)) { waitForGame(game); CloseHandle(game); }
     }
     WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ACLauncher";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&wc);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(100)); RegisterClassW(&wc);
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"ACLauncher", WS_OVERLAPPEDWINDOW, 50, 50, 1100, 600, nullptr, nullptr, inst, nullptr);
     DXGI_SWAP_CHAIN_DESC sd = {}; sd.BufferCount = 2; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.OutputWindow = hwnd; sd.SampleDesc.Count = 1; sd.Windowed = TRUE;

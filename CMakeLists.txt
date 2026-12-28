@@ -29,3 +29,4 @@ set_target_properties(dbghelp PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAK
 file(WRITE ${CMAKE_BINARY_DIR}/gen/fix.rc "1 RCDATA \"${CMAKE_BINARY_DIR}/proxy/dbghelp.dll\"\n")
 target_sources(ACLauncher PRIVATE ${CMAKE_BINARY_DIR}/gen/fix.rc)
 add_dependencies(ACLauncher dbghelp)
+target_sources(ACLauncher PRIVATE app.rc)  # the icon
