@@ -119,7 +119,11 @@ static void loadChoices() {
     }
     else { penalties = 1; hour = 12; ambient = 26; road = 32; grip = 95; opponents = 5; laps = 5; }
 }
+static fs::path cfgDir();
+static std::string repairControls(bool force);
+static std::wstring wide(const char* s);
 static void launch() {
+    repairControls(false);
     saveChoices();
     std::error_code ec;
     if (!fs::exists(root / "acs.exe") || car.empty() || track.empty()) { status = "Pick the game folder, a car and a track."; return; }
@@ -469,6 +473,10 @@ static std::string group(const Set& s) {  // which tab a setting belongs to; "" 
 static void settingsPage(const char* title) {
     if (loaded != page) loadSets();
     heading(title);
+    if (page == 3) {
+        ImGui::SameLine();
+        if (ImGui::Button("Restore default controls")) { status = repairControls(true); loaded = -1; }
+    }
     static std::string tab[10];
     List tabs;
     for (auto& s : sets) if (visible(s)) {
@@ -832,6 +840,83 @@ static void cspSettings() {  // Content Manager style: module list, then every s
     ImGui::SameLine(); ImGui::TextUnformatted(note.c_str());
     ImGui::EndChild();
 }
+static std::wstring openFile(const wchar_t* filter);
+static std::string installFonts(const fs::path& game) {  // .ttf files from the person's own ZIP
+    std::wstring from = openFile(L"Font ZIP\0*.zip\0");
+    if (from.empty()) return "";
+    FILE* in = _wfopen(from.c_str(), L"rb");
+    if (!in) return "Could not open the file.";
+    mz_zip_archive z = {}; int count = 0;
+    if (mz_zip_reader_init_cfile(&z, in, 0, 0)) {
+        std::error_code ec; fs::path dir = game / "content/fonts/system";
+        fs::create_directories(dir, ec);
+        for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
+            mz_zip_archive_file_stat st;
+            if (!mz_zip_reader_file_stat(&z, i, &st)) continue;
+            std::string n = st.m_filename;
+            n = n.substr(n.find_last_of("/\\") + 1);  // file name only
+            if (n.size() < 5 || n.find(':') != std::string::npos || _stricmp(n.c_str() + n.size() - 4, ".ttf")) continue;
+            FILE* out = _wfopen((dir / fs::u8path(n)).c_str(), L"wb");
+            if (out && mz_zip_reader_extract_to_cfile(&z, i, out, 0)) count++;
+            if (out) fclose(out);
+        }
+        mz_zip_reader_end(&z);
+    }
+    fclose(in);
+    return count ? "Installed " + std::to_string(count) + " fonts." : "No .ttf fonts found in that ZIP.";
+}
+static std::string uninstallCsp(const fs::path& game) {
+    if (MessageBoxW(GetActiveWindow(), L"Uninstall CSP? Its extension folder, including anything mods added there, is moved to a backup folder.",
+                    L"Uninstall CSP", MB_YESNO | MB_DEFBUTTON2) != IDYES) return "";
+    removeFix(game);
+    std::error_code ec;
+    for (const char* n : { "dwrite.dll", "dwrite.dll.disabled", "csp_version.txt" }) {
+        fs::remove(game / n, ec);
+        if (ec) return "Close the game and try again.";
+    }
+    fs::path backup = game / "extension_backup";
+    for (int i = 2; fs::exists(backup, ec); i++) backup = game / ("extension_backup" + std::to_string(i));
+    if (fs::exists(game / "extension", ec)) fs::rename(game / "extension", backup, ec);
+    return ec ? "Removed CSP, but the extension folder could not be moved." : "CSP uninstalled.";
+}
+// Fills in whatever controls.ini is missing; "force" starts again from the keyboard defaults.
+static std::string repairControls(bool force) {
+    static const char* full =
+        "[HEADER]\nINPUT_METHOD=KEYBOARD\n"
+        "[KEYBOARD]\nSTEERING_SPEED=1.75\nSTEERING_OPPOSITE_DIRECTION_SPEED=2.5\nSTEER_RESET_SPEED=1.8\nSTEER_GAIN=0.18\n"
+        "LOOKAHEAD_POINTS=6\nMINIMUM_STEERING=0\nGAS=0x26\nBRAKE=0x28\nRIGHT=0x27\nLEFT=0x25\nGEAR_UP=0x20\nGEAR_DOWN=0xA2\n"
+        "MOUSE_STEER=0\nMOUSE_ACCELERATOR_BRAKE=0\nMOUSE_SPEED=0.1\n"
+        "[X360]\nSTEER_THUMB=LEFT\nSTEER_GAMMA=2\nSTEER_FILTER=0.7\nSPEED_SENSITIVITY=0.18\nSTEER_DEADZONE=0\nSTEER_SPEED=0.2\nRUMBLE_INTENSITY=1\n"
+        "[STEER]\nJOY=-1\nAXLE=0\nSCALE=1\nLOCK=900\nFF_GAIN=1\nFILTER_FF=0\nMIN=-1\nMAX=1\n"
+        "[THROTTLE]\nJOY=-1\nAXLE=-1\nMIN=-1\nMAX=1\n[BRAKES]\nJOY=-1\nAXLE=-1\nMIN=-1\nMAX=1\nGAMMA=2.4\n"
+        "[CLUTCH]\nJOY=-1\nAXLE=-1\nMIN=-1\nMAX=1\n[GEARUP]\nJOY=-1\nBUTTON=-1\n[GEARDN]\nJOY=-1\nBUTTON=-1\n"
+        "[HANDBRAKE]\nJOY=-1\nAXLE=-1\nBUTTON=-1\n[BALANCEUP]\nJOY=-1\nBUTTON=-1\n[BALANCEDN]\nJOY=-1\nBUTTON=-1\n"
+        "[PADDLEUP]\nJOY=-1\nBUTTON=-1\n[PADDLEDN]\nJOY=-1\nBUTTON=-1\n[STARTER]\nJOY=-1\nBUTTON=-1\n"
+        "[GLANCE]\nJOY=-1\nJOYLEFT=-1\nJOYRIGHT=-1\nBUTTONLEFT=-1\nBUTTONRIGHT=-1\n"
+        "[SHIFTER]\nJOY=-1\nACTIVE=0\nGEAR_1=-1\nGEAR_2=-1\nGEAR_3=-1\nGEAR_4=-1\nGEAR_5=-1\nGEAR_6=-1\nGEAR_R=-1\n";
+    fs::path ini = cfgDir() / "controls.ini";
+    std::error_code ec;
+    fs::create_directories(ini.parent_path(), ec);
+    fs::copy_file(ini, ini.parent_path() / "controls.ini.before", fs::copy_options::skip_existing, ec);
+    if (force) fs::remove(ini, ec);
+    // a wheel setting with no wheel ever configured stops the race from starting
+    wchar_t method[32], wheel[128];
+    GetPrivateProfileStringW(L"HEADER", L"INPUT_METHOD", L"", method, 32, ini.c_str());
+    GetPrivateProfileStringW(L"CONTROLLERS", L"CON0", L"", wheel, 128, ini.c_str());
+    if (!method[0] || (!wcscmp(method, L"WHEEL") && !wheel[0])) WritePrivateProfileStringW(L"HEADER", L"INPUT_METHOD", L"KEYBOARD", ini.c_str());
+    std::string all = full, sec;
+    bool ok = true;
+    for (size_t a = 0, b; (b = all.find('\n', a)) != std::string::npos; a = b + 1) {
+        std::string line = all.substr(a, b - a);
+        if (line[0] == '[') { sec = line.substr(1, line.size() - 2); continue; }
+        size_t eq = line.find('=');
+        std::wstring s = wide(sec.c_str()), k = wide(line.substr(0, eq).c_str());
+        wchar_t now[16];
+        GetPrivateProfileStringW(s.c_str(), k.c_str(), L"?", now, 16, ini.c_str());
+        if (!wcscmp(now, L"?")) ok = WritePrivateProfileStringW(s.c_str(), k.c_str(), wide(line.substr(eq + 1).c_str()).c_str(), ini.c_str()) && ok;
+    }
+    return ok ? "Controls repaired." : "Could not write controls.ini.";
+}
 static void cspPage() {
     static int pick = 0;
     heading("Custom Shaders Patch");
@@ -861,6 +946,11 @@ static void cspPage() {
     }
     ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP active" : "CSP not active (vanilla)");
     ImGui::Text("Installed version: %s", cspVersion().c_str());
+    static std::string extra;
+    if (ImGui::Button("Install fonts (ZIP)", ImVec2(220, 40))) extra = installFonts(root);
+    ImGui::SameLine();
+    if (ImGui::Button("Uninstall CSP", ImVec2(200, 40))) { extra = uninstallCsp(root); if (!extra.empty()) status.clear(); }
+    ImGui::SameLine(); ImGui::TextUnformatted(extra.c_str());
     static std::string fix;
     ImGui::TextDisabled("FIX FOR NEWER PROTON (experimental, not needed on 9.0 ARM64EC)");
     if (ImGui::Button("Install fix", ImVec2(200, 40))) fix = installFix(root);
@@ -1231,6 +1321,19 @@ static void draw(HWND hwnd) {
             for (int i = 0; i < 3; i++) {
                 ImGui::SameLine();
                 if (slant(places[i], ImVec2(160, 36), spawn == i)) spawn = i;
+            }
+        }
+        std::error_code wfx;
+        fs::path def = root / "extension/config/weather_fx.ini";
+        if (fs::exists(def, wfx)) {
+            fs::path mine = cfgDir() / "extension/weather_fx.ini";
+            wchar_t d[16], n[16];
+            GetPrivateProfileStringW(L"BASIC", L"ENABLED", L"0", d, 16, def.c_str());
+            GetPrivateProfileStringW(L"BASIC", L"ENABLED", d, n, 16, mine.c_str());
+            bool on = n[0] == L'1';
+            if (ImGui::Checkbox("CSP Weather FX (turn off if it stays night)", &on)) {
+                fs::create_directories(mine.parent_path(), wfx);
+                WritePrivateProfileStringW(L"BASIC", L"ENABLED", on ? L"1" : L"0", mine.c_str());
             }
         }
         if (ImGui::BeginTable("cond", 3, ImGuiTableFlags_SizingStretchSame)) {
