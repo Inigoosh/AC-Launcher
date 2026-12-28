@@ -882,13 +882,33 @@ static void installMod(fs::path zip, fs::path game) {
         }
         // work out which folder inside the ZIP maps to where in the game
         std::string cut, add; bool known = false;
-        for (auto& n : names) {
-            std::string p = "/" + n;
-            for (const char* top : { "/content/", "/apps/", "/extension/", "/system/" }) {
-                size_t at = p.find(top);
-                if (!known && at != std::string::npos) { cut = n.substr(0, at); known = true; }
+        auto top = [&](const char* folder) {  // the ZIP already has the game's folder structure
+            for (auto& n : names) {
+                size_t at = ("/" + n).find(folder);
+                if (at != std::string::npos) { cut = n.substr(0, at); return true; }
             }
+            return false;
+        };
+        known = top("/content/");
+        // a bare car or track folder; checked before "extension", which many tracks carry inside them
+        for (size_t i = 0; !known && i < names.size(); i++) {
+            std::string p = "/" + names[i];
+            for (auto& c : p) c = (char)std::tolower((unsigned char)c);
+            size_t slash = p.rfind('/');
+            std::string file = p.substr(slash + 1);
+            size_t at = std::string::npos;
+            const char* kind = nullptr;
+            if (file == "ui_car.json") { at = p.find("/ui/"); kind = "content/cars/"; }
+            else if (file == "ui_track.json") { at = p.find("/ui/"); kind = "content/tracks/"; }
+            else if (file == "surfaces.ini") { at = p.rfind("/data/"); kind = "content/tracks/"; }
+            if (at == std::string::npos) continue;
+            std::string mod = names[i].substr(0, at ? at - 1 : 0);  // path of the mod folder inside the ZIP
+            add = kind;
+            if (mod.empty()) add += zip.stem().u8string() + "/";  // files sit at the top of the ZIP
+            else { size_t up = mod.rfind('/'); cut = up == std::string::npos ? "" : mod.substr(0, up + 1); }
+            known = true;
         }
+        if (!known) known = top("/apps/") || top("/extension/") || top("/system/");
         for (auto& n : names) {
             if (known) break;
             size_t slash = n.rfind('/');
@@ -896,10 +916,7 @@ static void installMod(fs::path zip, fs::path game) {
             size_t up = dir.rfind('/');
             std::string folder = dir.substr(up + 1), parent = up == std::string::npos ? "" : dir.substr(0, up + 1);
             if (folder.empty()) continue;
-            auto ui = dir.find("/ui");
-            if (file == "ui_car.json" && ui != std::string::npos) { add = "content/cars/"; size_t s = dir.rfind('/', ui - 1); cut = s == std::string::npos ? "" : dir.substr(0, s + 1); known = true; }
-            else if (file == "ui_track.json" && ui != std::string::npos) { add = "content/tracks/"; size_t s = dir.rfind('/', ui - 1); cut = s == std::string::npos ? "" : dir.substr(0, s + 1); known = true; }
-            else if (file == folder + ".py") { add = "apps/python/"; cut = parent; known = true; }
+            if (file == folder + ".py") { add = "apps/python/"; cut = parent; known = true; }
             else if (file == folder + ".lua") { add = "apps/lua/"; cut = parent; known = true; }
         }
         if (!known) result = 4;
@@ -924,8 +941,11 @@ static void installMod(fs::path zip, fs::path game) {
     modState = result; busy = false;
 }
 static void installBar() {  // upper right corner of every page
-    const char* text[] = { "", "Installing", "Installed. Restart the launcher to list new cars or tracks.", "Install failed.", "This ZIP layout wasn't recognised." };
+    const char* text[] = { "", "Installing", "Installed.", "Install failed.", "This ZIP layout wasn't recognised." };
     if (modState == 1) ImGui::Text("Installing: %d%%", (int)modDone); else ImGui::TextUnformatted(text[modState]);
+    static int seen = 0;
+    if (modState == 2 && seen != 2) { saveChoices(); refresh(); loadChoices(); }
+    seen = modState;
     ImGui::SameLine(ImGui::GetWindowWidth() - 210);
     ImGui::BeginDisabled(busy);
     if (primary("+ Install mod", ImVec2(200, 36))) {
