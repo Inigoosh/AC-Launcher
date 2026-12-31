@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <wincodec.h>
 #include <wininet.h>
+#include <sstream>
 #include <commdlg.h>
 #pragma comment(lib, "comdlg32")
 #include <atomic>
@@ -60,6 +61,8 @@ static void refresh() {
     cars = dirs(root / "content/cars"); car = first(cars); loadSkins();
     tracks = dirs(root / "content/tracks"); track = first(tracks); loadLayouts();
 }
+static float ui = 1;
+static ImVec2 Z(float x, float y) { return ImVec2(x * ui, y * ui); }
 // Gives the Windows/Wine file window a set size: 42% x 69% of the screen
 struct SizedDialog {
     static HHOOK& hook() { static HHOOK h = nullptr; return h; }
@@ -68,8 +71,9 @@ struct SizedDialog {
         wchar_t cls[16] = L"";
         if (code == HCBT_ACTIVATE && !done() && GetClassNameW((HWND)w, cls, 16) && !wcscmp(cls, L"#32770")) {
             done() = true;
-            int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-            SetWindowPos((HWND)w, nullptr, sw * 24 / 1000, 0, sw * 42 / 100, sh * 69 / 100, SWP_NOZORDER | SWP_NOACTIVATE);
+            HWND owner = GetWindow((HWND)w, GW_OWNER); RECT r;
+            if (!owner || !GetWindowRect(owner, &r)) SystemParametersInfoW(SPI_GETWORKAREA, 0, &r, 0);
+            SetWindowPos((HWND)w, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         return CallNextHookEx(hook(), code, w, l);
     }
@@ -203,11 +207,13 @@ static bool column(const char* id, const List& items, std::string& sel, float w)
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0))
         ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
     for (auto& s : items)
-        if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
+        if (ImGui::Selectable(s.c_str(), s == sel, 0, Z(0, 34)) && io.MouseDragMaxDistanceSqr[0] < 100) { sel = s; changed = true; }
     ImGui::EndChild();
     return changed;
 }
-static const ImVec4 RED(0.88f, 0.06f, 0.16f, 1);
+static ImVec4 RED(0.88f, 0.06f, 0.16f, 1);  // accent colour, changeable in Settings
+static ImVec4 BACK(0.06f, 0.06f, 0.06f, 1), PANEL(0.12f, 0.13f, 0.17f, 1), INK(1, 1, 1, 1);
+static ImU32 U(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
 static int page = 0, loaded = -1;
 struct Set { int page; const char* label; const char* file; const char* sec; const char* key; int kind; float lo, hi; const char* def; std::string val; bool touched; };
 // kind: 0 slider, 1 toggle, 2 choice (options in def, first is the default)
@@ -399,15 +405,37 @@ static void combo(const char* label, const List& items, std::string& sel) {
     ImGui::TextDisabled("%s", label);
     ImGui::PushID(label); ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##c", sel.c_str())) {
-        for (auto& s : items) if (ImGui::Selectable(s.c_str(), s == sel, 0, ImVec2(0, 30))) sel = s;
+        for (auto& s : items) if (ImGui::Selectable(s.c_str(), s == sel, 0, Z(0, 30))) sel = s;
         ImGui::EndCombo();
     }
     ImGui::PopID();
 }
 struct Tex { ID3D11ShaderResourceView* view = nullptr; UINT w = 0, h = 0; };
-static Tex texture(const fs::path& p) {  // loads once, then cached
+static void soften(std::vector<BYTE>& px, UINT& w, UINT& h, int amount) {  // shrink to a quarter, then box blur
+    UINT nw = (std::max)(1u, w / 4), nh = (std::max)(1u, h / 4);
+    std::vector<BYTE> a((size_t)nw * nh * 4), b;
+    for (UINT y = 0; y < nh; y++) for (UINT x = 0; x < nw; x++)
+        for (int c = 0; c < 4; c++) a[((size_t)y * nw + x) * 4 + c] = px[((size_t)(y * h / nh) * w + x * w / nw) * 4 + c];
+    b = a;
+    int r = (std::max)(1, amount / 3);
+    for (int pass = 0; pass < 4; pass++) {  // across, down, across, down
+        bool down = pass % 2 != 0;
+        int lines = down ? nw : nh, len = down ? nh : nw;
+        size_t step = down ? nw : 1, next = down ? 1 : nw;
+        for (int l = 0; l < lines; l++) for (int c = 0; c < 4; c++) {
+            auto at = [&](int i) { return (l * next + (size_t)(std::min)(len - 1, (std::max)(0, i)) * step) * 4 + c; };
+            int sum = 0;
+            for (int i = -r; i <= r; i++) sum += a[at(i)];
+            for (int i = 0; i < len; i++) { b[at(i)] = (BYTE)(sum / (2 * r + 1)); sum += a[at(i + r + 1)] - a[at(i - r)]; }
+        }
+        a = b;
+    }
+    px = a; w = nw; h = nh;
+}
+static Tex texture(const fs::path& p, int blur = 0) {  // loads once, then cached
     static std::map<std::wstring, Tex> cache;
-    auto found = cache.find(p.wstring());
+    const std::wstring key = p.wstring() + L"?" + std::to_wstring(blur);
+    auto found = cache.find(key);
     if (found != cache.end()) return found->second;
     Tex t; IWICImagingFactory* f = nullptr; IWICBitmapDecoder* d = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* c = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
@@ -418,6 +446,7 @@ static Tex texture(const fs::path& p) {  // loads once, then cached
         if (t.w && t.h && t.w <= 4096 && t.h <= 4096) {
             std::vector<BYTE> px((size_t)t.w * t.h * 4);
             if (SUCCEEDED(c->CopyPixels(nullptr, t.w * 4, (UINT)px.size(), px.data()))) {
+                if (blur > 0) soften(px, t.w, t.h, blur);
                 D3D11_TEXTURE2D_DESC td = {}; td.Width = t.w; td.Height = t.h; td.MipLevels = td.ArraySize = 1;
                 td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 D3D11_SUBRESOURCE_DATA data = { px.data(), t.w * 4, 0 };
@@ -427,7 +456,7 @@ static Tex texture(const fs::path& p) {  // loads once, then cached
         }
     }
     if (c) c->Release(); if (fr) fr->Release(); if (d) d->Release(); if (f) f->Release();
-    cache[p.wstring()] = t;
+    cache[key] = t;
     return t;
 }
 static void picture(const fs::path& p, ImVec2 size) {  // cropped to fill the box
@@ -452,7 +481,7 @@ static bool toggle(const char* id, bool* v) {
     bool hit = ImGui::InvisibleButton(id, ImVec2(64, 34));
     if (hit) *v = !*v;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p, ImVec2(p.x + 64, p.y + 34), *v ? IM_COL32(224, 16, 42, 255) : IM_COL32(60, 63, 72, 255), 17);
+    dl->AddRectFilled(p, ImVec2(p.x + 64, p.y + 34), *v ? U(RED) : IM_COL32(60, 63, 72, 255), 17);
     dl->AddCircleFilled(ImVec2(p.x + (*v ? 47 : 17), p.y + 17), 13, IM_COL32_WHITE);
     return hit;
 }
@@ -510,7 +539,7 @@ static void settingsPage(const char* title) {
     if (!tabs.empty() && std::find(tabs.begin(), tabs.end(), cur) == tabs.end()) cur = tabs[0];
     for (size_t i = 0; i < tabs.size(); i++) {
         if (i) ImGui::SameLine();
-        if (cur == tabs[i] ? primary(tabs[i].c_str(), ImVec2(180, 40)) : ImGui::Button(tabs[i].c_str(), ImVec2(180, 40))) { cur = tabs[i]; waiting = nullptr; }
+        if (cur == tabs[i] ? primary(tabs[i].c_str(), Z(180, 40)) : ImGui::Button(tabs[i].c_str(), Z(180, 40))) { cur = tabs[i]; waiting = nullptr; }
     }
     auto shown = [&](const Set& s) { return visible(s) && (group(s).empty() || group(s) == cur); };
     int count = 0; for (auto& s : sets) if (shown(s)) count++;
@@ -543,7 +572,7 @@ static void settingsPage(const char* title) {
             std::string shown = waiting == &s ? "Press a key (Esc cancels)" : code < 0 ? "Not set" : (name[0] ? fs::path(name).u8string() : s.val);
             if (ImGui::Button(shown.c_str(), ImVec2(ImGui::GetContentRegionAvail().x - 110, 0))) waiting = &s;
             ImGui::SameLine();
-            if (ImGui::Button("Default", ImVec2(100, 0))) { s.val = s.def; s.touched = true; waiting = nullptr; }
+            if (ImGui::Button("Default", Z(100, 0))) { s.val = s.def; s.touched = true; waiting = nullptr; }
         } else if (s.kind == 5) {
             char b[16]; std::snprintf(b, sizeof(b), "%s", s.val.c_str());
             if (ImGui::InputText("##v", b, sizeof(b), ImGuiInputTextFlags_CharsDecimal)) { s.val = b; s.touched = true; }
@@ -563,7 +592,7 @@ static void settingsPage(const char* title) {
             while (a < all.size()) {
                 size_t b = all.find('|', a); if (b == std::string::npos) b = all.size();
                 std::string o = all.substr(a, b - a);
-                if (ImGui::Selectable(std::string(s.key) == "SHADOW_MAP_SIZE" && o == "-1" ? "Off" : o.c_str(), o == s.val, 0, ImVec2(0, 30))) { s.val = o; s.touched = true; }
+                if (ImGui::Selectable(std::string(s.key) == "SHADOW_MAP_SIZE" && o == "-1" ? "Off" : o.c_str(), o == s.val, 0, Z(0, 30))) { s.val = o; s.touched = true; }
                 a = b + 1;
             }
             ImGui::EndCombo();
@@ -571,11 +600,11 @@ static void settingsPage(const char* title) {
         ImGui::PopID();
     }
     ImGui::EndChild();
-    if (ImGui::Button("Reload", ImVec2(200, 52))) loaded = -1;
+    if (ImGui::Button("Reload", Z(200, 52))) loaded = -1;
     ImGui::SameLine();
-    if (primary("Apply", ImVec2(200, 52))) apply();
+    if (primary("Apply", Z(200, 52))) apply();
     if (page == 4) {
-        ImGui::SameLine(); if (ImGui::Button("Autofill screen", ImVec2(200, 52))) autofill(0);
+        ImGui::SameLine(); if (ImGui::Button("Autofill screen", Z(200, 52))) autofill(0);
     }
     ImGui::SameLine(); ImGui::TextUnformatted(status.c_str());
 }
@@ -701,7 +730,14 @@ static std::string importIni(const fs::path& from) {  // one .ini: write its set
     auto low = [](std::string t) { for (auto& c : t) c = (char)std::tolower((unsigned char)c); return t; };
     struct Row { std::string sec, key, val; };
     auto read = [&](const fs::path& p) {
-        std::vector<Row> rows; std::ifstream in(p); std::string line, sec;
+        std::vector<Row> rows; std::ifstream f(p, std::ios::binary); std::string line, sec;
+        std::string data((std::istreambuf_iterator<char>(f)), {});
+        if (data.size() > 1 && data.compare(0, 2, "\xFF\xFE") == 0) {  // UTF-16, as some editors save it
+            std::u16string u;
+            for (size_t i = 2; i + 1 < data.size(); i += 2) u += char16_t((unsigned char)data[i] | ((unsigned char)data[i + 1] << 8));
+            data = fs::path(u).u8string();
+        }
+        std::istringstream in(data);
         while (std::getline(in, line)) {
             if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
             line = trim(line.substr(0, line.find(';')));
@@ -811,7 +847,7 @@ static void cspSettings() {  // Content Manager style: module list, then every s
         WritePrivateProfileStringW(wide(sec.c_str()).c_str(), wide(key.c_str()).c_str(), wide(v.c_str()).c_str(), (mine / fs::u8path(f)).c_str());
     };
     std::string picked;
-    ImGui::BeginChild("groups", ImVec2(280, 0));
+    ImGui::BeginChild("groups", Z(280, 0));
     ImGui::TextDisabled("Extensions");
     for (auto& f : files) {
         ImGui::PushID(f.c_str());
@@ -876,10 +912,10 @@ static void cspSettings() {  // Content Manager style: module list, then every s
     }
     ImGui::SameLine();
     ImGui::BeginChild("right");
-    ImGui::BeginChild("body", ImVec2(0, -48));
+    ImGui::BeginChild("body", Z(0, -84));
     if (!file.empty()) heading(title(file).c_str());
     ImGui::TextDisabled("CSP %s", cspVersion().c_str());
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 5));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, Z(8, 5));
     int columns = 1;
     for (size_t n = 0; n < secs.size(); n++) {
         Section& sec = secs[n];
@@ -958,7 +994,7 @@ static void cspSettings() {  // Content Manager style: module list, then every s
         }
     }
     ImGui::SameLine(); if (ImGui::Button("Export")) note = exportCsp();
-    ImGui::SameLine(); ImGui::SetNextItemWidth(180); ImGui::InputText("##name", preset, sizeof(preset));
+    ImGui::SameLine(); ImGui::SetNextItemWidth(180 * ui); ImGui::InputText("##name", preset, sizeof(preset));
     ImGui::SameLine(); if (ImGui::Button("Save preset")) {
         std::string name = preset;
         if (name.empty() || name.find_first_of("/\\:*?\"<>|.") != std::string::npos) note = "Use a name without symbols.";
@@ -968,18 +1004,18 @@ static void cspSettings() {  // Content Manager style: module list, then every s
             chosen = name;
         }
     }
-    ImGui::SameLine(); ImGui::SetNextItemWidth(180);
+    ImGui::SameLine(); ImGui::SetNextItemWidth(180 * ui);
     if (ImGui::BeginCombo("##presets", chosen.empty() ? "Presets" : chosen.c_str())) {
         for (fs::directory_iterator it(presets, ec), end; !ec && it != end; it.increment(ec)) {
             if (it->path().extension() != ".zip") continue;
             std::string name = it->path().stem().u8string();
-            if (ImGui::Selectable(name.c_str(), name == chosen, 0, ImVec2(0, 30))) chosen = name;
+            if (ImGui::Selectable(name.c_str(), name == chosen, 0, Z(0, 30))) chosen = name;
         }
         ImGui::EndCombo();
     }
     ImGui::SameLine(); if (ImGui::Button("Load") && !chosen.empty())
         note = importCsp((presets / fs::u8path(chosen + ".zip")).wstring(), true);
-    ImGui::SameLine(); ImGui::TextUnformatted(note.c_str());
+    ImGui::TextUnformatted(note.c_str());
     ImGui::EndChild();
 }
 static std::wstring openFile(const wchar_t* filter);
@@ -1039,7 +1075,9 @@ static std::string repairControls(bool force) {
     fs::path ini = cfgDir() / "controls.ini";
     std::error_code ec;
     fs::create_directories(ini.parent_path(), ec);
-    fs::copy_file(ini, ini.parent_path() / "controls.ini.before", fs::copy_options::skip_existing, ec);
+    fs::path bak = ini.parent_path() / "controls.ini.before";
+    for (int i = 2; force && fs::exists(bak, ec); i++) bak = ini.parent_path() / ("controls.ini.before" + std::to_string(i));
+    fs::copy_file(ini, bak, fs::copy_options::skip_existing, ec);
     if (force) fs::remove(ini, ec);
     // a wheel setting with no wheel ever configured stops the race from starting
     wchar_t method[32], wheel[128];
@@ -1063,11 +1101,11 @@ static void cspPage() {
     static int pick = 0;
     heading("Custom Shaders Patch");
     std::error_code ec;
-    ImGui::SetNextItemWidth(200);
+    ImGui::SetNextItemWidth(200 * ui);
     ImGui::Combo("##version", &pick, VERSIONS, IM_ARRAYSIZE(VERSIONS));
     ImGui::SameLine();
     ImGui::BeginDisabled(busy);
-    if (primary("Download and install", ImVec2(260, 0))) {
+    if (primary("Download and install", Z(260, 0))) {
         if (!fs::exists(root / "acs.exe", ec)) status = "Pick the game folder first (Settings).";
         else { busy = true; status.clear(); std::thread(installCsp, std::string(VERSIONS[pick]), root).detach(); }
     }
@@ -1089,15 +1127,15 @@ static void cspPage() {
     ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP active" : "CSP not active (vanilla)");
     ImGui::Text("Installed version: %s", cspVersion().c_str());
     static std::string extra;
-    if (ImGui::Button("Install fonts (ZIP)", ImVec2(220, 40))) extra = installFonts(root);
+    if (ImGui::Button("Install fonts (ZIP)", Z(220, 40))) extra = installFonts(root);
     ImGui::SameLine();
-    if (ImGui::Button("Uninstall CSP", ImVec2(200, 40))) { extra = uninstallCsp(root); if (!extra.empty()) status.clear(); }
+    if (ImGui::Button("Uninstall CSP", Z(200, 40))) { extra = uninstallCsp(root); if (!extra.empty()) { status.clear(); cspState = 0; } }
     ImGui::SameLine(); ImGui::TextUnformatted(extra.c_str());
     static std::string fix;
     ImGui::TextWrapped("Compatibility fix for newer Proton versions. Try it if the game crashes with CSP. So you'll not be stuck using Proton 9 ARM64EC.");
-    if (ImGui::Button("Install fix", ImVec2(200, 40))) fix = installFix(root);
+    if (ImGui::Button("Install fix", Z(200, 40))) fix = installFix(root);
     ImGui::SameLine();
-    if (ImGui::Button("Undo fix", ImVec2(200, 40))) fix = removeFix(root);
+    if (ImGui::Button("Undo fix", Z(200, 40))) fix = removeFix(root);
     ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
 }
 static std::atomic<int> modState{0}, modDone{0};  // state: 1 installing, 2 done, 3 failed, 4 not recognised
@@ -1226,11 +1264,11 @@ static void installBar() {  // upper right corner of every page
     static int seen = 0;
     if (modState == 2 && seen != 2) { saveChoices(); refresh(); loadChoices(); }
     seen = modState;
-    ImGui::SameLine(ImGui::GetWindowWidth() - 320);
-    if (page == 13 ? primary("Fix", ImVec2(100, 36)) : ImGui::Button("Fix", ImVec2(100, 36))) { page = 13; loaded = -1; status.clear(); }
+    ImGui::SameLine(ImGui::GetWindowWidth() - 320 * ui);
+    if (page == 13 ? primary("Fix", Z(100, 36)) : ImGui::Button("Fix", Z(100, 36))) { page = 13; loaded = -1; status.clear(); }
     ImGui::SameLine();
     ImGui::BeginDisabled(busy);
-    if (primary("+ Import", ImVec2(200, 36))) {
+    if (primary("+ Import", Z(200, 36))) {
         wchar_t file[MAX_PATH] = L"";
         OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
         o.lpstrFilter = L"Mods (ZIP, RAR, 7z)\0*.zip;*.rar;*.7z\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH;
@@ -1252,7 +1290,7 @@ static void appsPage() {
     for (int i = 0; i < 2; i++) {
         if (i) ImGui::SameLine();
         const char* label = i ? "Python apps" : "Lua apps";
-        if (tab == i ? primary(label, ImVec2(180, 40)) : ImGui::Button(label, ImVec2(180, 40))) tab = i;
+        if (tab == i ? primary(label, Z(180, 40)) : ImGui::Button(label, Z(180, 40))) tab = i;
     }
     std::error_code ec;
     ImGui::BeginChild("apps", ImVec2(0, 0), ImGuiChildFlags_Borders);
@@ -1294,9 +1332,9 @@ static std::wstring openFile(const wchar_t* filter) {
 }
 static bool tabs(const char* a, const char* b, int& tab) {
     int old = tab;
-    if (tab == 0 ? primary(a, ImVec2(180, 40)) : ImGui::Button(a, ImVec2(180, 40))) tab = 0;
+    if (tab == 0 ? primary(a, Z(180, 40)) : ImGui::Button(a, Z(180, 40))) tab = 0;
     ImGui::SameLine();
-    if (tab == 1 ? primary(b, ImVec2(180, 40)) : ImGui::Button(b, ImVec2(180, 40))) tab = 1;
+    if (tab == 1 ? primary(b, Z(180, 40)) : ImGui::Button(b, Z(180, 40))) tab = 1;
     return old != tab;
 }
 static List iniFiles(const fs::path& dir) {
@@ -1339,7 +1377,7 @@ static void garagePage() {
         ImGui::TextUnformatted(note.c_str());
         ImGui::BeginChild("list", ImVec2(0, 0), ImGuiChildFlags_Borders);
         List files = iniFiles(dir);
-        for (auto& f : files) if (ImGui::Selectable(f.c_str(), f == chosen, 0, ImVec2(0, 34))) chosen = f;
+        for (auto& f : files) if (ImGui::Selectable(f.c_str(), f == chosen, 0, Z(0, 34))) chosen = f;
         if (files.empty()) ImGui::TextUnformatted("No setups for this car and track.");
         ImGui::EndChild();
     } else {
@@ -1376,7 +1414,7 @@ static void filtersPage() {
         ImGui::BeginChild("list", ImVec2(0, 0), ImGuiChildFlags_Borders);
         for (auto& f : iniFiles(dir)) {
             std::string name = f.substr(0, f.size() - 4);
-            if (ImGui::Selectable(name.c_str(), name == current, 0, ImVec2(0, 34))) {
+            if (ImGui::Selectable(name.c_str(), name == current, 0, Z(0, 34))) {
                 WritePrivateProfileStringW(L"POST_PROCESS", L"FILTER", wide(name.c_str()).c_str(), ini.c_str());
                 WritePrivateProfileStringW(L"POST_PROCESS", L"ENABLED", L"1", ini.c_str());
                 note = "Selected " + name;
@@ -1384,8 +1422,8 @@ static void filtersPage() {
         }
         ImGui::EndChild();
     } else {
-        ImGui::BeginChild("list", ImVec2(300, 0), ImGuiChildFlags_Borders);
-        for (auto& w : dirs(root / "content/weather")) if (ImGui::Selectable(w.c_str(), w == weather, 0, ImVec2(0, 34))) weather = w;
+        ImGui::BeginChild("list", Z(300, 0), ImGuiChildFlags_Borders);
+        for (auto& w : dirs(root / "content/weather")) if (ImGui::Selectable(w.c_str(), w == weather, 0, Z(0, 34))) weather = w;
         ImGui::EndChild();
         ImGui::SameLine();
         float width = ImGui::GetContentRegionAvail().x;
@@ -1397,7 +1435,7 @@ static void icon(int i, ImVec2 c) {
     auto box = [&](float a, float b, float e, float f) { d->AddRectFilled(ImVec2(x + a, y + b), ImVec2(x + e, y + f), w, 2); };
     if (i == 0) { d->AddTriangleFilled(ImVec2(x - 11, y - 1), ImVec2(x, y - 11), ImVec2(x + 11, y - 1), w); box(-7, -2, 7, 9); }
     else if (i == 1) { box(-11, -1, 11, 6); box(-6, -7, 6, 0); box(-9, 5, -4, 10); box(4, 5, 9, 10); }
-    else if (i == 2) d->AddEllipse(c, ImVec2(12, 7), w, -0.4f, 0, 3);
+    else if (i == 2) d->AddEllipse(c, Z(12, 7), w, -0.4f, 0, 3);
     else if (i == 3) { d->AddCircle(c, 10, w, 0, 3); box(-9, -1, 9, 2); box(-1, 0, 2, 9); }
     else if (i == 4) { d->AddRect(ImVec2(x - 11, y - 8), ImVec2(x + 11, y + 6), w, 2, 0, 2); box(-5, 7, 5, 10); }
     else if (i == 5) { box(-10, -4, -4, 4); d->AddTriangleFilled(ImVec2(x - 6, y), ImVec2(x + 3, y - 10), ImVec2(x + 3, y + 10), w); box(7, -6, 9, 6); }
@@ -1413,7 +1451,7 @@ static bool slant(const char* label, ImVec2 size, bool on, float scale = 1.0f) {
     bool hit = ImGui::InvisibleButton(label, size);
     ImDrawList* d = ImGui::GetWindowDrawList();
     float k = size.y * 0.3f;
-    ImU32 col = on ? IM_COL32(224, 16, 42, 255) : ImGui::IsItemHovered() ? IM_COL32(52, 56, 70, 255) : IM_COL32(31, 33, 43, 255);
+    ImU32 col = on ? U(RED) : ImGui::IsItemHovered() ? IM_COL32(52, 56, 70, 255) : U(PANEL);
     d->AddQuadFilled(ImVec2(p.x + k, p.y), ImVec2(p.x + size.x, p.y), ImVec2(p.x + size.x - k, p.y + size.y), ImVec2(p.x, p.y + size.y), col);
     ImFont* font = ImGui::GetFont(); float fs = ImGui::GetFontSize() * scale;
     const char* end = strstr(label, "##"); if (!end) end = label + strlen(label);
@@ -1427,7 +1465,7 @@ static void stripes(ImVec2 a, float w, float h) {  // diagonal red livery over t
     d->AddQuadFilled(ImVec2(a.x, a.y), ImVec2(x + k, a.y), ImVec2(x, a.y + h), ImVec2(a.x, a.y + h), IM_COL32(10, 11, 15, 235));
     const float bars[][2] = { {0, 22}, {32, 9}, {50, 4} };
     for (auto& b : bars)
-        d->AddQuadFilled(ImVec2(x + k + b[0], a.y), ImVec2(x + k + b[0] + b[1], a.y), ImVec2(x + b[0] + b[1], a.y + h), ImVec2(x + b[0], a.y + h), IM_COL32(224, 16, 42, 255));
+        d->AddQuadFilled(ImVec2(x + k + b[0], a.y), ImVec2(x + k + b[0] + b[1], a.y), ImVec2(x + b[0] + b[1], a.y + h), ImVec2(x + b[0], a.y + h), U(RED));
 }
 static void tick(bool ok, const std::string& text) {  // drawn mark, so no special font is needed
     ImVec2 p = ImGui::GetCursorScreenPos(); float h = ImGui::GetTextLineHeight();
@@ -1474,18 +1512,18 @@ static void fixPage() {
     const char* wine = nullptr;
     if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
         if (auto get = (const char* (*)())(void*)GetProcAddress(nt, "wine_get_version")) wine = get();
-    ImGui::BeginChild("ver", ImVec2(0, 100), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("ver", Z(0, 100), ImGuiChildFlags_Borders);
     ImGui::Text("Wine version: %s", wine ? wine : "Unable to detect");
     ImGui::TextWrapped("The launcher can't read your Proton version. Check it in the container settings.");
     ImGui::EndChild();
     float w = (ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x) / 3;
     auto card = [&](const char* id, const char* title, bool ok, const char* state, const char* text) {
-        ImGui::BeginChild(id, ImVec2(w, 280), ImGuiChildFlags_Borders);
+        ImGui::BeginChild(id, ImVec2(w, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
         ImGui::TextUnformatted(title); tick(ok, state);
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
         ImGui::TextWrapped("%s", text); ImGui::PopStyleColor();
     };
-    ImVec2 wide_(-1, 48);
+    ImVec2 wide_(-1, 48 * ui);
     ImGui::BeginDisabled(busy);
     card("p", "Proton fix", proton, proton ? "Installed" : "Not installed", "For newer Proton, when CSP says it failed to patch. Undo it before changing Proton.");
     if (primary("Install", ImVec2(ImGui::GetContentRegionAvail().x, 48))) { note[0] = installFix(root); next = 0; }
@@ -1495,7 +1533,7 @@ static void fixPage() {
     if (primary("Install##font", ImVec2(ImGui::GetContentRegionAvail().x, 48))) { note[1] = fontFix(root); next = 0; }
     ImGui::TextWrapped("%s", note[1].c_str()); ImGui::EndChild(); ImGui::SameLine();
     card("c", "Controls fix", true, "Ready", "For the message that controls are not configured correctly. Restores default controls.");
-    if (primary("Repair controls.ini", ImVec2(ImGui::GetContentRegionAvail().x, 48))) { note[2] = repairControls(true); next = 0; }
+    if (primary("Repair controls.ini", ImVec2(ImGui::GetContentRegionAvail().x, 48))) { if (MessageBoxW(GetActiveWindow(), L"Replace your controls with the defaults? A backup is saved first.", L"Controls fix", MB_YESNO | MB_DEFBUTTON2) == IDYES) { note[2] = repairControls(true); next = 0; } }
     ImGui::TextWrapped("%s", note[2].c_str()); ImGui::EndChild();
     ImGui::EndDisabled();
     ImGui::BeginChild("files", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
@@ -1506,28 +1544,147 @@ static void fixPage() {
     }
     ImGui::EndChild();
 }
+static int sizePick = 1, custom = 120, wall = 0, dark = 60;  // wall: none, red fade, carbon, picture
+static std::string wallFile;
+static bool relook = true;
+static void saveLook() { std::ofstream(exeDir / "look.txt") << sizePick << ' ' << custom << ' ' << wall << ' ' << dark << '\n' << wallFile; }
+static void loadLook() {
+    std::ifstream in(exeDir / "look.txt"); int a, b, c, d;
+    if (!(in >> a >> b >> c >> d)) return;
+    sizePick = (std::min)(3, (std::max)(0, a)); custom = (std::min)(180, (std::max)(70, b));
+    wall = (std::min)(3, (std::max)(0, c)); dark = (std::min)(90, (std::max)(0, d));
+    in.ignore(); std::getline(in, wallFile);
+}
+static ImVec4* const COLORS[] = { &RED, &BACK, &PANEL, &INK };
+static int blurAmount = 0, glass = 0;  // wallpaper blur and see-through panels, in %
+static void applyColors() {
+    ImVec4* c = ImGui::GetStyle().Colors;
+    ImVec4 hover(PANEL.x + 0.08f, PANEL.y + 0.09f, PANEL.z + 0.10f, 1);
+    c[ImGuiCol_Button] = c[ImGuiCol_FrameBg] = ImVec4(PANEL.x, PANEL.y, PANEL.z, 1 - glass / 100.0f);
+    c[ImGuiCol_ButtonHovered] = c[ImGuiCol_FrameBgHovered] = hover;
+    c[ImGuiCol_ButtonActive] = c[ImGuiCol_FrameBgActive] = RED;
+    c[ImGuiCol_SliderGrab] = c[ImGuiCol_SliderGrabActive] = c[ImGuiCol_CheckMark] = RED;
+    c[ImGuiCol_Header] = c[ImGuiCol_HeaderActive] = RED;
+    c[ImGuiCol_HeaderHovered] = hover;
+    c[ImGuiCol_PopupBg] = BACK;
+    c[ImGuiCol_Text] = INK;
+    c[ImGuiCol_TextDisabled] = ImVec4(INK.x, INK.y, INK.z, 0.55f);
+}
+static void saveColors() {
+    std::ofstream o(exeDir / "colors.txt");
+    for (ImVec4* c : COLORS) o << c->x << ' ' << c->y << ' ' << c->z << '\n';
+    o << blurAmount << ' ' << glass << '\n';
+}
+static void loadColors() {
+    std::ifstream in(exeDir / "colors.txt");
+    for (ImVec4* c : COLORS) { float r, g, b; if (in >> r >> g >> b) *c = ImVec4(r, g, b, 1); }
+    int b, g;
+    if (in >> b >> g) { blurAmount = (std::min)(100, (std::max)(0, b)); glass = (std::min)(80, (std::max)(0, g)); }
+}
+static void colorSettings() {
+    ImGui::Separator(); ImGui::TextUnformatted("UI colours");
+    const char* names[] = { "Accent", "Background", "Buttons and panels", "Text" };
+    static int sel = 0;
+    for (int i = 0; i < 4; i++) {
+        if (sel == i ? primary(names[i], Z(250, 40)) : ImGui::Button(names[i], Z(250, 40))) sel = i;
+        if (i % 2 == 0) ImGui::SameLine();
+    }
+    ImVec4& col = *COLORS[sel];
+    ImGui::SetNextItemWidth(320 * ui);
+    if (ImGui::ColorPicker3("##wheel", &col.x, ImGuiColorEditFlags_PickerHueWheel | ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_DisplayHex)) applyColors();
+    if (ImGui::IsItemDeactivatedAfterEdit()) saveColors();
+    float h, sat, v; ImGui::ColorConvertRGBtoHSV(col.x, col.y, col.z, h, sat, v);
+    int bright = (int)(v * 100 + 0.5f);
+    ImGui::SetNextItemWidth(320 * ui);
+    if (ImGui::SliderInt("Brightness", &bright, 5, 100, "%d%%")) { ImGui::ColorConvertHSVtoRGB(h, sat, bright / 100.0f, col.x, col.y, col.z); applyColors(); }
+    if (ImGui::IsItemDeactivatedAfterEdit()) saveColors();
+    ImGui::SetNextItemWidth(320 * ui);
+    if (ImGui::SliderInt("See-through", &glass, 0, 80, "%d%%")) applyColors();
+    if (ImGui::IsItemDeactivatedAfterEdit()) saveColors();
+    if (ImGui::Button("Reset colours", Z(360, 44))) {
+        RED = ImVec4(0.88f, 0.06f, 0.16f, 1); BACK = ImVec4(0.06f, 0.06f, 0.06f, 1);
+        PANEL = ImVec4(0.12f, 0.13f, 0.17f, 1); INK = ImVec4(1, 1, 1, 1); glass = 0;
+        applyColors(); saveColors();
+    }
+}
+static void applyLook() {  // between frames only: rebuilds the font so it stays sharp
+    static const ImGuiStyle base = ImGui::GetStyle();
+    const float sizes[] = { 0.85f, 1.0f, 1.2f };
+    ui = sizePick == 3 ? custom / 100.0f : sizes[sizePick];
+    ImGui::GetStyle() = base; ImGui::GetStyle().ScaleAllSizes(ui);
+    ImGuiIO& io = ImGui::GetIO(); io.Fonts->Clear();
+    std::error_code ec; bool found = false;
+    for (const char* f : { "C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf", "C:\\Windows\\Fonts\\arial.ttf" })
+        if (fs::exists(f, ec)) { io.Fonts->AddFontFromFileTTF(f, 20.0f * ui); found = true; break; }
+    if (!found) { io.Fonts->AddFontDefault(); io.FontGlobalScale = ui; }
+    applyColors();
+    ImGui_ImplDX11_InvalidateDeviceObjects();
+}
+static void wallpaper() {
+    ImDrawList* dl = ImGui::GetBackgroundDrawList(); ImVec2 end = ImGui::GetIO().DisplaySize;
+    if (wall == 1) dl->AddRectFilledMultiColor(ImVec2(0, 0), end, U(ImVec4(RED.x * 0.35f, RED.y * 0.35f, RED.z * 0.35f, 1)), U(BACK), U(BACK), U(BACK));
+    if (wall == 2) for (float x = -end.y; x < end.x; x += 40) dl->AddLine(ImVec2(x, 0), ImVec2(x + end.y, end.y), IM_COL32(30, 31, 36, 255), 14);
+    if (wall != 3) return;
+    static int shown = -1;
+    if (shown < 0 || !ImGui::IsMouseDown(0)) shown = blurAmount;  // re-blur once the slider is let go
+    Tex t = texture(fs::u8path(wallFile), shown);
+    if (!t.view) return;
+    float k = (std::max)(end.x / t.w, end.y / t.h), u = (1 - end.x / (t.w * k)) / 2, v = (1 - end.y / (t.h * k)) / 2;
+    dl->AddImage((ImTextureID)t.view, ImVec2(0, 0), end, ImVec2(u, v), ImVec2(1 - u, 1 - v));
+    dl->AddRectFilled(ImVec2(0, 0), end, IM_COL32(0, 0, 0, dark * 255 / 100));
+}
+static void lookSettings() {
+    ImGui::Separator(); ImGui::TextUnformatted("UI size");
+    const char* names[] = { "Small", "Medium", "Large", "Custom" };
+    for (int i = 0; i < 4; i++) {
+        if (i) ImGui::SameLine();
+        if (sizePick == i ? primary(names[i], Z(130, 44)) : ImGui::Button(names[i], Z(130, 44))) { sizePick = i; if (i < 3) { relook = true; saveLook(); } }
+    }
+    if (sizePick == 3) {
+        ImGui::SetNextItemWidth(360 * ui); ImGui::SliderInt("Custom size", &custom, 70, 180, "%d%%");
+        if (primary("Apply", Z(360, 44))) { relook = true; saveLook(); }
+    }
+    ImGui::Separator(); ImGui::TextUnformatted("Wallpaper");
+    const char* walls[] = { "None", "Accent fade", "Carbon" };
+    for (int i = 0; i < 3; i++) {
+        if (i) ImGui::SameLine();
+        if (wall == i ? primary(walls[i], Z(176, 70)) : ImGui::Button(walls[i], Z(176, 70))) { wall = i; saveLook(); }
+    }
+    static std::string note;
+    if (ImGui::Button("Choose picture...", Z(548, 44))) {
+        std::wstring from = openFile(L"Pictures (JPG, PNG, BMP)\0*.jpg;*.jpeg;*.png;*.bmp\0");
+        if (!from.empty()) {
+            if (texture(from).view) { wallFile = fs::path(from).u8string(); wall = 3; note.clear(); saveLook(); }
+            else note = "Couldn't load that picture (4096 x 4096 at most).";
+        }
+    }
+    if (!note.empty()) ImGui::TextWrapped("%s", note.c_str());
+    if (wall == 3) {
+        ImGui::SetNextItemWidth(360 * ui); ImGui::SliderInt("Blur", &blurAmount, 0, 100, "%d%%"); if (ImGui::IsItemDeactivatedAfterEdit()) saveColors();
+        ImGui::SetNextItemWidth(360 * ui); ImGui::SliderInt("Darkness", &dark, 0, 90, "%d%%"); if (ImGui::IsItemDeactivatedAfterEdit()) saveLook(); }
+}
 static void draw(HWND hwnd) {
+    wallpaper();
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
-    ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
-    heading("AC");
+    ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground);
     const char* names[] = { "Home", "Contents", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Apps", "Garage", "Filters" };
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
     if (page == 2) page = 1;  // cars and tracks share one page
-    float edge = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+    ImGui::BeginChild("nav", Z(190, 0));
+    heading("AC");
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.08f, 0.5f));
     for (int i : { 0, 1, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
-        ImVec2 size(ImGui::CalcTextSize(names[i]).x + 20, 36);
-        ImGui::SameLine();
-        if (ImGui::GetCursorScreenPos().x + size.x > edge) ImGui::NewLine();  // wrap on narrow screens
-        bool on = page == i;
-        if (on ? primary(names[i], size) : ImGui::Button(names[i], size)) { page = i; loaded = -1; status.clear(); }
+        if (page == i ? primary(names[i], Z(172, 42)) : ImGui::Button(names[i], Z(172, 42))) { page = i; loaded = -1; status.clear(); }
     }
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
     ImGui::SameLine();
-    if (ImGui::GetCursorScreenPos().x > edge - 330) ImGui::NewLine();  // narrow screens: own row
+    ImGui::BeginChild("main");
+    ImGui::Dummy(Z(1, 36));
     installBar();
-    ImGui::Separator();
     ImGui::BeginChild("body");
     float half = (ImGui::GetContentRegionAvail().x - 10) / 2;
     if (page == 0) {
@@ -1562,9 +1719,9 @@ static void draw(HWND hwnd) {
         const char* modes[] = { "Practice", "Hot Lap", "Race", "Drift", "Drag" };
         for (int i = 0; i < 5; i++) {
             if (i) ImGui::SameLine();
-            if (slant(modes[i], ImVec2(124, 40), hotlap == i)) hotlap = i;
+            if (slant(modes[i], Z(124, 40), hotlap == i)) hotlap = i;
         }
-        ImGui::BeginChild("session", ImVec2(0, -60), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("session", Z(0, -60), ImGuiChildFlags_Borders);
         if (hotlap == 2 && ImGui::BeginTable("race", 2, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextColumn(); slider("LAPS", "##l", &laps, 1, 30, "%d");
             ImGui::TableNextColumn(); slider("AI CARS", "##o", &opponents, 1, 15, "%d");
@@ -1573,8 +1730,8 @@ static void draw(HWND hwnd) {
         if (hotlap != 2 && hotlap != 4) {
             int h = sessionMin / 60, m = sessionMin % 60;
             ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("SESSION TIME");
-            ImGui::SameLine(); ImGui::SetNextItemWidth(150); bool edited = ImGui::InputInt("hours", &h);
-            ImGui::SameLine(); ImGui::SetNextItemWidth(150); edited = ImGui::InputInt("minutes", &m, 5) || edited;
+            ImGui::SameLine(); ImGui::SetNextItemWidth(150 * ui); bool edited = ImGui::InputInt("hours", &h);
+            ImGui::SameLine(); ImGui::SetNextItemWidth(150 * ui); edited = ImGui::InputInt("minutes", &m, 5) || edited;
             if (edited) sessionMin = (std::min)(1440, (std::max)(1, h * 60 + m));
         }
         bool pen = penalties != 0;
@@ -1585,7 +1742,7 @@ static void draw(HWND hwnd) {
             const char* places[] = { "Pit", "Start line", "Hot lap start" };
             for (int i = 0; i < 3; i++) {
                 ImGui::SameLine();
-                if (slant(places[i], ImVec2(160, 36), spawn == i)) spawn = i;
+                if (slant(places[i], Z(160, 36), spawn == i)) spawn = i;
             }
         }
         std::error_code wfx;
@@ -1604,7 +1761,7 @@ static void draw(HWND hwnd) {
         ImGui::TextWrapped("%s", status.c_str());
         ImGui::EndChild();
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, ImGui::GetContentRegionAvail().x - 300));
-        if (slant("Launch Game", ImVec2(300, 48), true, 1.3f)) launch();
+        if (slant("Launch Game", Z(300, 48), true, 1.3f)) launch();
     } else if (page == 1) {
         ImGui::BeginChild("carside", ImVec2(half, 0));
         picture(carImage(), ImVec2(half, half * 0.4f));
@@ -1625,14 +1782,16 @@ static void draw(HWND hwnd) {
     } else if (page == 7) {
         heading("Settings");
         ImGui::TextDisabled("GAME FOLDER"); ImGui::TextWrapped("%s", root.u8string().c_str());
-        if (ImGui::Button("Browse", ImVec2(220, 52))) pickFolder(hwnd);
-        if (ImGui::Button("Rescan cars and tracks", ImVec2(220, 52))) refresh();
+        if (ImGui::Button("Browse", Z(220, 52))) pickFolder(hwnd);
+        if (ImGui::Button("Rescan cars and tracks", Z(220, 52))) refresh();
         bool close = !keepOpen();
         if (toggle("##close", &close)) {
             std::error_code ec;
             if (close) fs::remove(exeDir / "keep_open.txt", ec); else std::ofstream(exeDir / "keep_open.txt") << 1;
         }
         ImGui::SameLine(); ImGui::TextUnformatted("Close launcher while playing (saves RAM)");
+        lookSettings();
+        colorSettings();
     } else if (page == 10) {
         appsPage();
     } else if (page == 11) {
@@ -1644,6 +1803,7 @@ static void draw(HWND hwnd) {
     } else if (page == 8) {
         cspSettings();
     } else settingsPage(names[page]);
+    ImGui::EndChild();
     ImGui::EndChild();
     ImGui::End();
 }
@@ -1702,8 +1862,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     }
     target(); ShowWindow(hwnd, SW_MAXIMIZE);
     ImGui::CreateContext(); ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr;
-    for (const char* f : { "C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf", "C:\\Windows\\Fonts\\arial.ttf" })
-        if (fs::exists(f)) { io.Fonts->AddFontFromFileTTF(f, 20.0f); break; }
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
     st.Colors[ImGuiCol_Button] = st.Colors[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.13f, 0.17f, 1);
@@ -1711,22 +1869,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     st.Colors[ImGuiCol_SliderGrab] = st.Colors[ImGuiCol_SliderGrabActive] = st.Colors[ImGuiCol_CheckMark] = RED;
     st.GrabMinSize = 30;
     ImGuiStyle& s = ImGui::GetStyle();
-    s.FrameRounding = s.ChildRounding = 6; s.FramePadding = ImVec2(12, 10); s.ItemSpacing = ImVec2(10, 10); s.ScrollbarSize = 26;
+    s.FrameRounding = s.ChildRounding = 10;
+    s.Colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0); s.FramePadding = Z(12, 10); s.ItemSpacing = Z(10, 10); s.ScrollbarSize = 26;
     s.Colors[ImGuiCol_Header] = s.Colors[ImGuiCol_HeaderActive] = ImVec4(0.80f, 0.06f, 0.15f, 1);
     ImGui_ImplWin32_Init(hwnd); ImGui_ImplDX11_Init(dev, ctx);
     refresh();
     loadChoices();
+    loadLook();
+    loadColors();
 
     int frames = 3; MSG msg = {};
     while (msg.message != WM_QUIT) {
         if (frames <= 0) WaitMessage();  // idle: no drawing until something happens
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); frames = 3; }
         if (msg.message == WM_QUIT || !rtv) { frames = 0; continue; }
+        if (relook) { relook = false; applyLook(); frames = 3; }
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         draw(hwnd);
         if (busy || modState == 1) frames = 2;  // keep progress moving
         ImGui::Render();
-        const float bg[4] = { 0.06f, 0.07f, 0.08f, 1 };
+        const float bg[4] = { BACK.x, BACK.y, BACK.z, 1 };
         ctx->OMSetRenderTargets(1, &rtv, nullptr); ctx->ClearRenderTargetView(rtv, bg);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         swap->Present(1, 0); frames--;
