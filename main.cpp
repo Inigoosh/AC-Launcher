@@ -35,6 +35,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 
 static ID3D11Device* dev; static ID3D11DeviceContext* ctx;
 static IDXGISwapChain* swap; static ID3D11RenderTargetView* rtv;
+static ID3D11Texture2D* lastFrame;  // copy of what is on screen
 static fs::path root, exeDir;
 static List cars, skins, tracks, layouts;
 static bool isScreen = false;  // true in the child that draws the launcher
@@ -524,7 +525,6 @@ static std::string group(const Set& s) {  // which tab a setting belongs to; "" 
 }
 static void settingsPage(const char* title) {
     if (loaded != page) loadSets();
-    heading(title);
     if (page == 3) {
         ImGui::SameLine();
         if (ImGui::Button("Restore default controls")) { status = repairControls(true); loaded = -1; }
@@ -700,7 +700,7 @@ static std::wstring presetDialog(bool save, const wchar_t* suggest = L"csp_setti
     if (!save) file[0] = 0;
     OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
     o.lpstrFilter = L"ZIP\0*.zip\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.lpstrDefExt = L"zip";
-    o.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    o.Flags = OFN_EXPLORER | OFN_ENABLESIZING | OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
     SizedDialog sized;
     return (save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o)) ? file : L"";
 }
@@ -1099,7 +1099,6 @@ static std::string repairControls(bool force) {
 }
 static void cspPage() {
     static int pick = 0;
-    heading("Custom Shaders Patch");
     std::error_code ec;
     ImGui::SetNextItemWidth(200 * ui);
     ImGui::Combo("##version", &pick, VERSIONS, IM_ARRAYSIZE(VERSIONS));
@@ -1132,10 +1131,6 @@ static void cspPage() {
     if (ImGui::Button("Uninstall CSP", Z(200, 40))) { extra = uninstallCsp(root); if (!extra.empty()) { status.clear(); cspState = 0; } }
     ImGui::SameLine(); ImGui::TextUnformatted(extra.c_str());
     static std::string fix;
-    ImGui::TextWrapped("Compatibility fix for newer Proton versions. Try it if the game crashes with CSP. So you'll not be stuck using Proton 9 ARM64EC.");
-    if (ImGui::Button("Install fix", Z(200, 40))) fix = installFix(root);
-    ImGui::SameLine();
-    if (ImGui::Button("Undo fix", Z(200, 40))) fix = removeFix(root);
     ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
 }
 static std::atomic<int> modState{0}, modDone{0};  // state: 1 installing, 2 done, 3 failed, 4 not recognised
@@ -1272,7 +1267,7 @@ static void installBar() {  // upper right corner of every page
         wchar_t file[MAX_PATH] = L"";
         OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
         o.lpstrFilter = L"Mods (ZIP, RAR, 7z)\0*.zip;*.rar;*.7z\0"; o.lpstrFile = file; o.nMaxFile = MAX_PATH;
-        o.Flags = OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
+        o.Flags = OFN_EXPLORER | OFN_ENABLESIZING | OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
         std::error_code ec;
         bool chosen = false;
         { SizedDialog sized; chosen = GetOpenFileNameW(&o) != 0; }
@@ -1286,7 +1281,6 @@ static void installBar() {  // upper right corner of every page
 }
 static void appsPage() {
     static int tab = 0;
-    heading("Apps");
     for (int i = 0; i < 2; i++) {
         if (i) ImGui::SameLine();
         const char* label = i ? "Python apps" : "Lua apps";
@@ -1326,7 +1320,7 @@ static void appsPage() {
 static std::wstring openFile(const wchar_t* filter) {
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow();
-    o.lpstrFilter = filter; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.Flags = OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
+    o.lpstrFilter = filter; o.lpstrFile = file; o.nMaxFile = MAX_PATH; o.Flags = OFN_EXPLORER | OFN_ENABLESIZING | OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
     SizedDialog sized;
     return GetOpenFileNameW(&o) ? file : L"";
 }
@@ -1507,7 +1501,6 @@ static void fixPage() {
         add("Proton fix file inside this app", FindResourceW(nullptr, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(10)) != nullptr);
         proton = fs::exists(root / "dbghelp_wine.dll", ec);
     }
-    heading("Fix");
     ImGui::TextDisabled("Proton, font and controls fixes.");
     const char* wine = nullptr;
     if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
@@ -1672,20 +1665,18 @@ static void draw(HWND hwnd) {
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
     if (page == 2) page = 1;  // cars and tracks share one page
-    ImGui::BeginChild("nav", Z(190, 0));
     heading("AC");
-    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.08f, 0.5f));
-    for (int i : { 0, 1, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
+    for (int i : { 0, 1, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
-        if (page == i ? primary(names[i], Z(172, 42)) : ImGui::Button(names[i], Z(172, 42))) { page = i; loaded = -1; status.clear(); }
+        const float need = ImGui::CalcTextSize(names[i]).x + 24 * ui;
+        ImGui::SameLine();
+        if (ImGui::GetContentRegionAvail().x < need + 320 * ui) ImGui::NewLine();  // wrap before Fix and Import
+        if (page == i ? primary(names[i], ImVec2(need, 36 * ui)) : ImGui::Button(names[i], ImVec2(need, 36 * ui))) { page = i; loaded = -1; status.clear(); }
     }
-    ImGui::PopStyleVar();
-    ImGui::EndChild();
     ImGui::SameLine();
-    ImGui::BeginChild("main");
-    ImGui::Dummy(Z(1, 36));
     installBar();
     ImGui::BeginChild("body");
+    if (page != 0) heading(page == 13 ? "Fix" : page == 6 ? "Custom Shaders Patch" : names[page]);
     float half = (ImGui::GetContentRegionAvail().x - 10) / 2;
     if (page == 0) {
         float shot = (std::max)(110.0f, ImGui::GetIO().DisplaySize.y * 0.30f);
@@ -1780,7 +1771,6 @@ static void draw(HWND hwnd) {
     } else if (page == 6) {
         cspPage();
     } else if (page == 7) {
-        heading("Settings");
         ImGui::TextDisabled("GAME FOLDER"); ImGui::TextWrapped("%s", root.u8string().c_str());
         if (ImGui::Button("Browse", Z(220, 52))) pickFolder(hwnd);
         if (ImGui::Button("Rescan cars and tracks", Z(220, 52))) refresh();
@@ -1823,7 +1813,13 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
     if (m == WM_SIZE && swap && w != SIZE_MINIMIZED) {
         if (rtv) { rtv->Release(); rtv = nullptr; }
+        if (lastFrame) { lastFrame->Release(); lastFrame = nullptr; }
         swap->ResizeBuffers(0, LOWORD(l), HIWORD(l), DXGI_FORMAT_UNKNOWN, 0); target();
+    }
+    if (m == WM_PAINT && swap && lastFrame) {  // a file window runs its own loop, so repaint from the copy
+        ID3D11Texture2D* back = nullptr;
+        if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&back)))) { ctx->CopyResource(back, lastFrame); back->Release(); swap->Present(0, 0); }
+        ValidateRect(h, nullptr); return 0;
     }
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(h, m, w, l);
@@ -1891,6 +1887,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
         const float bg[4] = { BACK.x, BACK.y, BACK.z, 1 };
         ctx->OMSetRenderTargets(1, &rtv, nullptr); ctx->ClearRenderTargetView(rtv, bg);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        ID3D11Texture2D* back = nullptr;
+        if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&back)))) {
+            if (!lastFrame) { D3D11_TEXTURE2D_DESC d; back->GetDesc(&d); d.BindFlags = 0; dev->CreateTexture2D(&d, nullptr, &lastFrame); }
+            if (lastFrame) ctx->CopyResource(lastFrame, back);
+            back->Release();
+        }
         swap->Present(1, 0); frames--;
     }
     saveChoices();
