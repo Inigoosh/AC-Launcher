@@ -501,7 +501,14 @@ static void settingsPage(const char* title) {
         ImGui::PushID(&s);
         ImGui::TextUnformatted(s.label);
         ImGui::SetNextItemWidth(-1);
-        if (s.kind == 0) {
+        if (s.page == 9 && (s.kind == 0 || s.kind == 3)) {  // Assists: - and + buttons instead of sliders
+            float v = std::strtof(s.val.c_str(), nullptr);
+            float step = s.kind == 0 ? 0.5f : (s.hi - s.lo >= 50 ? 5.0f : 1.0f);
+            if (ImGui::InputFloat("##v", &v, step, step, s.kind == 0 ? "%.2f" : "%.0f")) {
+                v = v < s.lo ? (float)s.lo : v > s.hi ? (float)s.hi : v;
+                char b[16]; std::snprintf(b, sizeof(b), s.kind == 0 ? "%.2f" : "%.0f", v); s.val = b; s.touched = true;
+            }
+        } else if (s.kind == 0) {
             float scale = s.page == 5 ? 100.0f : 1.0f, v = std::strtof(s.val.c_str(), nullptr) * scale;
             if (ImGui::SliderFloat("##v", &v, s.lo * scale, s.hi * scale, scale > 1 ? "%.0f%%" : "%.2f")) {
                 char b[16]; std::snprintf(b, sizeof(b), "%.2f", v / scale); s.val = b; s.touched = true;
@@ -742,6 +749,8 @@ static void cspSettings() {  // Content Manager style: module list, then every s
             std::string note2 = semi == std::string::npos ? "" : line.substr(semi + 1);
             line = line.substr(0, semi);
             line.erase(line.find_last_not_of(" \t\r") + 1);
+            if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+            line.erase(0, line.find_first_not_of(" \t"));
             if (line.size() > 2 && line[0] == '[') { secs.push_back({ line.substr(1, line.find(']') - 1), {} }); continue; }
             size_t eq = line.find('=');
             if (secs.empty() || eq == std::string::npos) continue;
@@ -777,7 +786,7 @@ static void cspSettings() {  // Content Manager style: module list, then every s
     if (!file.empty()) heading(title(file).c_str());
     ImGui::TextDisabled("CSP %s", cspVersion().c_str());
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 5));
-    int columns = std::max(1, (int)(ImGui::GetContentRegionAvail().x / 360));
+    int columns = 1;
     for (size_t n = 0; n < secs.size(); n++) {
         Section& sec = secs[n];
         ImGui::Spacing(); ImGui::TextUnformatted((pretty(sec.name) + ":").c_str()); ImGui::Separator();
@@ -789,21 +798,40 @@ static void cspSettings() {  // Content Manager style: module list, then every s
                 bool changed = false;
                 if (it.check) {
                     bool on = it.val == "1";
-                    if (ImGui::Checkbox(it.label.c_str(), &on)) { it.val = on ? "1" : "0"; changed = true; }
+                    if (ImGui::Checkbox("##c", &on)) { it.val = on ? "1" : "0"; changed = true; }
+                    ImGui::SameLine(); ImGui::TextWrapped("%s", it.label.c_str());
                 } else {
-                    float wide_ = ImGui::GetContentRegionAvail().x, x = ImGui::GetCursorPosX();
-                    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(it.label.c_str());
-                    ImGui::SameLine(x + wide_ * 0.55f); ImGui::SetNextItemWidth(wide_ * 0.45f);
+                    float wide_ = ImGui::GetContentRegionAvail().x;
+                    ImGui::TextWrapped("%s", it.label.c_str());
+                    ImGui::SetNextItemWidth(wide_);
                     if (it.ranged) {
                         float v = std::strtof(it.val.c_str(), nullptr) * it.scale;
                         if (ImGui::SliderFloat("##v", &v, it.lo, it.hi, it.scale > 1 ? "%.0f%%" : "%g")) {
                             char b[32]; std::snprintf(b, sizeof(b), "%g", v / it.scale); it.val = b;
                         }
+                        changed = ImGui::IsItemDeactivatedAfterEdit();
                     } else {
+                        char* end = nullptr;
+                        float v = std::strtof(it.val.c_str(), &end);
+                        std::string low = it.label;
+                        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                        bool number = !it.val.empty() && end && !*end && it.val.compare(0, 2, "0x") != 0 && std::fabs(v) < 1e6f
+                            && low.find("key") == std::string::npos && low.find("button") == std::string::npos;
+                        if (number) {  // no stated range: guess one once, so it stays still while dragging
+                            float* top = ImGui::GetStateStorage()->GetFloatRef(ImGui::GetID("top"), 0.0f);
+                            bool* whole = ImGui::GetStateStorage()->GetBoolRef(ImGui::GetID("whole"), it.val.find('.') == std::string::npos);
+                            if (*top <= 0) *top = (std::max)(std::fabs(v) * 2, *whole ? 10.0f : 1.0f);
+                            ImGui::SetNextItemWidth(wide_ * 0.75f);
+                            if (ImGui::SliderFloat("##s", &v, v < 0 ? -*top : 0.0f, *top, *whole ? "%.0f" : "%.2f")) {
+                                char b[32]; std::snprintf(b, sizeof(b), *whole ? "%.0f" : "%.2f", v); it.val = b;
+                            }
+                            changed = ImGui::IsItemDeactivatedAfterEdit();
+                            ImGui::SameLine(0, 4); ImGui::SetNextItemWidth(-1);
+                        }
                         char b[256]; std::snprintf(b, sizeof(b), "%s", it.val.c_str());
                         if (ImGui::InputText("##v", b, sizeof(b))) it.val = b;
+                        changed = changed || ImGui::IsItemDeactivatedAfterEdit();
                     }
-                    changed = ImGui::IsItemDeactivatedAfterEdit();
                 }
                 if (changed) save(file, sec.name, it.key, it.val);
                 ImGui::PopID();
@@ -955,7 +983,7 @@ static void cspPage() {
     if (ImGui::Button("Uninstall CSP", ImVec2(200, 40))) { extra = uninstallCsp(root); if (!extra.empty()) status.clear(); }
     ImGui::SameLine(); ImGui::TextUnformatted(extra.c_str());
     static std::string fix;
-    ImGui::TextDisabled("FIX FOR NEWER PROTON (experimental, not needed on 9.0 ARM64EC)");
+    ImGui::TextWrapped("Compatibility fix for newer Proton versions. Try it if the game crashes with CSP. So you'll not be stuck using Proton 9 ARM64EC.");
     if (ImGui::Button("Install fix", ImVec2(200, 40))) fix = installFix(root);
     ImGui::SameLine();
     if (ImGui::Button("Undo fix", ImVec2(200, 40))) fix = removeFix(root);
@@ -1061,13 +1089,49 @@ static void installMod(fs::path zip, fs::path game) {
     fs::remove_all(temp, tec);
     modState = result; busy = false;
 }
+static std::string fontFix(const fs::path& game) {  // uses fonts already in this Windows/Wine system
+    wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
+    fs::path from = fs::path(win) / "Fonts", to = game / "content/fonts/system";
+    std::error_code ec;
+    if (!fs::exists(game / "acs.exe", ec)) return "Set the game folder first.";
+    fs::create_directories(to, ec);
+    int count = 0;
+    for (const char* name : { "segoeui.ttf", "verdana.ttf", "verdanai.ttf" }) {
+        if (fs::exists(to / name, ec)) { count++; continue; }  // never overwrite the game's own
+        for (const char* source : { name, "tahoma.ttf", "arial.ttf" })
+            if (fs::exists(from / source, ec) && fs::copy_file(from / source, to / name, ec)) { count++; break; }
+    }
+    return count == 3 ? "Fonts are in place." : "No usable font found in " + from.u8string();
+}
+static std::string checkGame(const fs::path& game) {
+    std::string missing; std::error_code ec;
+    for (const char* f : { "acs.exe", "content/cars", "content/tracks", "content/weather", "content/fonts", "system/cfg" })
+        if (!fs::exists(game / f, ec)) missing += std::string("\nMissing: ") + f;
+    return missing.empty() ? "Main game files found." : "Problems:" + missing;
+}
 static void installBar() {  // upper right corner of every page
     const char* text[] = { "", "Installing", "Installed.", "Install failed.", "This mod's folder layout wasn't recognised." };
     if (modState == 1) ImGui::Text("Installing: %d%%", (int)modDone); else ImGui::TextUnformatted(text[modState]);
     static int seen = 0;
     if (modState == 2 && seen != 2) { saveChoices(); refresh(); loadChoices(); }
     seen = modState;
-    ImGui::SameLine(ImGui::GetWindowWidth() - 210);
+    ImGui::SameLine(ImGui::GetWindowWidth() - 320);
+    static std::string fixed;
+    if (ImGui::Button("Fix", ImVec2(100, 36))) { fixed.clear(); ImGui::OpenPopup("Fix"); }
+    if (ImGui::BeginPopup("Fix")) {
+        ImVec2 wide_(280, 44);
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("Proton fix", wide_)) fixed = installFix(root);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420); ImGui::TextUnformatted("Compatibility fix for newer Proton versions. Try it if the game crashes with CSP. So you'll not be stuck using Proton 9 ARM64EC."); ImGui::PopTextWrapPos();
+        if (ImGui::Button("Undo Proton fix", wide_)) fixed = removeFix(root);
+        if (ImGui::Button("Controls fix (restore defaults)", wide_)) fixed = repairControls(true);
+        if (ImGui::Button("Font fix", wide_)) fixed = fontFix(root);
+        if (ImGui::Button("Game file check", wide_)) fixed = checkGame(root);
+        ImGui::EndDisabled();
+        if (!fixed.empty()) ImGui::TextUnformatted(fixed.c_str());
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
     ImGui::BeginDisabled(busy);
     if (primary("+ Install mod", ImVec2(200, 36))) {
         wchar_t file[MAX_PATH] = L"";
@@ -1269,53 +1333,62 @@ static void draw(HWND hwnd) {
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
-    ImGui::BeginChild("nav", ImVec2(200, 0), ImGuiChildFlags_Borders);
-    heading("AC"); ImGui::TextDisabled("LAUNCHER");
-    const char* names[] = { "Home", "Cars", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Apps", "Garage", "Filters" };
-    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.8f, 0.5f));
+    heading("AC");
+    const char* names[] = { "Home", "Contents", "Tracks", "Controls", "Graphics", "Audio", "CSP", "Settings", "CSP Settings", "Assists", "Apps", "Garage", "Filters" };
     bool hasCsp = cspInstalled();
     if (page == 8 && !hasCsp) page = 6;
-    for (int i : { 0, 1, 2, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
+    if (page == 2) page = 1;  // cars and tracks share one page
+    float edge = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+    for (int i : { 0, 1, 11, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
-        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImVec2 size(ImGui::CalcTextSize(names[i]).x + 20, 36);
+        ImGui::SameLine();
+        if (ImGui::GetCursorScreenPos().x + size.x > edge) ImGui::NewLine();  // wrap on narrow screens
         bool on = page == i;
-        if (on ? primary(names[i], ImVec2(-1, 40)) : ImGui::Button(names[i], ImVec2(-1, 40))) { page = i; loaded = -1; status.clear(); }
-        icon(i, ImVec2(p.x + 24, p.y + 20));
+        if (on ? primary(names[i], size) : ImGui::Button(names[i], size)) { page = i; loaded = -1; status.clear(); }
     }
-    ImGui::PopStyleVar();
-    ImGui::EndChild();
-    ImGui::SameLine();
+    ImGui::Separator();
     ImGui::BeginChild("body");
     installBar();
     float half = (ImGui::GetContentRegionAvail().x - 10) / 2;
     if (page == 0) {
-        fs::path exeHero = exeDir / "hero.jpg";
-        ImVec2 start = ImGui::GetCursorPos();
-        float full = ImGui::GetContentRegionAvail().x;
-        picture(fs::exists(exeHero) ? exeHero : carImage(), ImVec2(full, 200));
-        ImVec2 after = ImGui::GetCursorPos(), a = ImGui::GetItemRectMin();
-        stripes(a, full, 200);
-        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 16)); ImGui::TextDisabled("WELCOME BACK");
-        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 42)); heading(driver);
-        ImGui::SetCursorPos(ImVec2(start.x + 24, start.y + 80)); ImGui::TextUnformatted("Drive. Race. Repeat.");
-        ImGui::SetCursorPos(ImVec2(start.x + 16, start.y + 116));
-        if (slant("LAUNCH  >>", ImVec2(300, 68), true, 1.5f)) launch();
-        ImGui::SetCursorPos(after);
-        auto card = [&](const char* id, const char* title, const std::string& name, const fs::path& img, int go) {
-            ImGui::BeginChild(id, ImVec2(half, 120), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
-            picture(img, ImVec2(150, 90)); ImGui::SameLine();
-            ImGui::BeginGroup(); ImGui::TextDisabled("%s", title); ImGui::TextUnformatted(name.c_str());
-            if (ImGui::Button("Change")) page = go;
-            ImGui::EndGroup(); ImGui::EndChild();
+        auto slider = [](const char* label, const char* id, int* v, int lo, int hi, const char* fmt) {
+            ImGui::TextDisabled("%s", label);
+            ImGui::SetNextItemWidth(-1); ImGui::SliderInt(id, v, lo, hi, fmt);
         };
-        card("c", "Car", car, carImage(), 1); ImGui::SameLine(); card("t", "Track", track, trackImage(), 2);
-        ImGui::BeginChild("session", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        // top row: car, track, then the conditions
+        if (ImGui::BeginTable("top", 4, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn();
+            picture(carImage(), ImVec2(ImGui::GetContentRegionAvail().x, 110));
+            if (ImGui::IsItemClicked()) page = 1;
+            ImGui::TextUnformatted(car.c_str()); combo("LIVERY", skins, skin);
+            ImGui::TableNextColumn();
+            picture(trackImage(), ImVec2(ImGui::GetContentRegionAvail().x, 110));
+            if (ImGui::IsItemClicked()) page = 1;
+            ImGui::TextUnformatted(track.c_str()); combo("LAYOUT", layouts, layout);
+            ImGui::TableNextColumn();
+            slider("TIME", "##h", &hour, 8, 18, "%d:00");
+            slider("AIR TEMPERATURE", "##a", &ambient, 0, 40, "%d C");
+            slider("ROAD TEMPERATURE", "##r", &road, 0, 60, "%d C");
+            ImGui::TableNextColumn();
+            combo("WEATHER", dirs(root / "content/weather"), weather);
+            slider("TRACK GRIP", "##g", &grip, 80, 100, "%d%%");
+            ImGui::EndTable();
+        }
+        ImGui::Separator();
+        // session tabs, with that session's options underneath
         const char* modes[] = { "Practice", "Hot Lap", "Race", "Drift", "Drag" };
         for (int i = 0; i < 5; i++) {
             if (i) ImGui::SameLine();
             if (slant(modes[i], ImVec2(124, 40), hotlap == i)) hotlap = i;
         }
-        ImGui::SameLine(); bool pen = penalties != 0;
+        ImGui::BeginChild("session", ImVec2(0, -60), ImGuiChildFlags_Borders);
+        if (hotlap == 2 && ImGui::BeginTable("race", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn(); slider("LAPS", "##l", &laps, 1, 30, "%d");
+            ImGui::TableNextColumn(); slider("AI CARS", "##o", &opponents, 1, 15, "%d");
+            ImGui::EndTable();
+        }
+        bool pen = penalties != 0;
         if (ImGui::Checkbox("Penalties", &pen)) penalties = pen;
         ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("SPAWN");
         if (hotlap == 2 || hotlap == 4) { ImGui::SameLine(); ImGui::TextUnformatted("Starting grid"); }
@@ -1339,40 +1412,35 @@ static void draw(HWND hwnd) {
                 WritePrivateProfileStringW(L"BASIC", L"ENABLED", on ? L"1" : L"0", mine.c_str());
             }
         }
-        if (ImGui::BeginTable("cond", 3, ImGuiTableFlags_SizingStretchSame)) {
-            auto slider = [](const char* label, const char* id, int* v, int lo, int hi, const char* fmt) {
-                ImGui::TableNextColumn(); ImGui::TextDisabled("%s", label);
-                ImGui::SetNextItemWidth(-1); ImGui::SliderInt(id, v, lo, hi, fmt);
-            };
-            slider("TIME", "##h", &hour, 8, 18, "%d:00");
-            slider("AIR TEMPERATURE", "##a", &ambient, 0, 40, "%d C");
-            slider("ROAD TEMPERATURE", "##r", &road, 0, 60, "%d C");
-            slider("TRACK GRIP", "##g", &grip, 80, 100, "%d%%");
-            if (hotlap == 2) { slider("AI CARS", "##o", &opponents, 1, 15, "%d"); slider("LAPS", "##l", &laps, 1, 30, "%d"); }
-            ImGui::TableNextColumn(); ImGui::TextDisabled("WEATHER");
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::BeginCombo("##w", weather.c_str())) {
-                for (auto& w : dirs(root / "content/weather")) if (ImGui::Selectable(w.c_str(), w == weather, 0, ImVec2(0, 30))) weather = w;
-                ImGui::EndCombo();
-            }
-            ImGui::EndTable();
-        }
-        ImGui::EndChild();
         ImGui::TextWrapped("%s", status.c_str());
+        ImGui::EndChild();
+        // bottom right: preset and go
+        std::error_code pe;
+        fs::path preset = exeDir / "preset.txt", last = exeDir / "last.txt";
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, ImGui::GetContentRegionAvail().x - 540));
+        ImGui::BeginDisabled(!fs::exists(preset, pe));
+        if (ImGui::Button("Load preset", ImVec2(150, 48))) { fs::copy_file(preset, last, fs::copy_options::overwrite_existing, pe); loadChoices(); }
+        ImGui::EndDisabled(); ImGui::SameLine();
+        if (ImGui::Button("Save preset", ImVec2(150, 48))) {
+            saveChoices(); fs::copy_file(last, preset, fs::copy_options::overwrite_existing, pe);
+            status = pe ? "Could not save the preset." : "Preset saved.";
+        }
+        ImGui::SameLine();
+        if (slant("GO!  >>", ImVec2(220, 48), true, 1.3f)) launch();
     } else if (page == 1) {
-        if (column("CARS", cars, car, half)) loadSkins();
-        ImGui::SameLine(); ImGui::BeginChild("opt");
-        picture(carImage(), ImVec2(half, half * 0.5f));
+        ImGui::BeginChild("carside", ImVec2(half, 0));
+        picture(carImage(), ImVec2(half, half * 0.4f));
         combo("LIVERY", skins, skin);
         ImGui::TextDisabled("DRIVER");
         ImGui::SetNextItemWidth(-1); ImGui::InputText("##driver", driver, sizeof(driver));
         if (ImGui::IsItemDeactivatedAfterEdit()) saveChoices();
+        if (column("CARS", cars, car, 0)) loadSkins();
         ImGui::EndChild();
-    } else if (page == 2) {
-        if (column("TRACKS", tracks, track, half)) loadLayouts();
-        ImGui::SameLine(); ImGui::BeginChild("opt");
-        picture(trackImage(), ImVec2(half, half * 0.5f));
+        ImGui::SameLine();
+        ImGui::BeginChild("trackside", ImVec2(0, 0));
+        picture(trackImage(), ImVec2(half, half * 0.4f));
         combo("LAYOUT", layouts, layout);
+        if (column("TRACKS", tracks, track, 0)) loadLayouts();
         ImGui::EndChild();
     } else if (page == 6) {
         cspPage();
