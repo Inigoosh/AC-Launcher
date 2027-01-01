@@ -299,6 +299,14 @@ static std::vector<Set> sets = {
     {5, "Dirt under car", "audio.ini", "LEVELS", "DIRT_BOTTOM", 0, 0.0f, 1.0f, "1.0"},
     {5, "Skid sound entry point", "audio.ini", "SKIDS", "ENTRY_POINT", 5, 0, 200, "100"},
     {3, "Combine with keyboard (0/1)", "controls.ini", "ADVANCED", "COMBINE_WITH_KEYBOARD_CONTROL", 1, 0, 1, "0"},
+    {3, "Steering lock (degrees)", "controls.ini", "STEER", "LOCK", 3, 40, 1440, "900"},
+    {3, "Steering scale", "controls.ini", "STEER", "SCALE", 0, 0.1f, 2, "1"},
+    {3, "Wheel steering gamma", "controls.ini", "STEER", "STEER_GAMMA", 0, 0.5f, 3, "1"},
+    {3, "Wheel steering filter", "controls.ini", "STEER", "STEER_FILTER", 0, 0, 0.99f, "0"},
+    {3, "Wheel speed sensitivity", "controls.ini", "STEER", "SPEED_SENSITIVITY", 0, 0, 1, "0"},
+    {3, "Force feedback gain", "controls.ini", "STEER", "FF_GAIN", 0, 0, 2, "1"},
+    {3, "Force feedback filter", "controls.ini", "STEER", "FILTER_FF", 0, 0, 0.99f, "0"},
+    {3, "Force feedback damper", "controls.ini", "STEER", "FF_DAMPER", 0, 0, 1, "0"},
     {3, "Wheel device number", "controls.ini", "STEER", "JOY", 5, -1, 15, "-1"},
     {3, "Steering axis", "controls.ini", "STEER", "AXLE", 5, -1, 31, "-1"},
     {3, "Button debounce (ms)", "controls.ini", "STEER", "DEBOUNCING_MS", 5, 0, 500, "50"},
@@ -408,7 +416,7 @@ static void addActions() {  // key and gamepad bindings, plus any others already
         {"Flash headlights", "ACTION_HEADLIGHTS_FLASH", "-1"}, {"Horn", "ACTION_HORN", "0x48"}, {"Change camera", "ACTION_CHANGE_CAMERA", "0x43"},
         {"Look left", "GLANCELEFT", "-1"}, {"Look right", "GLANCERIGHT", "-1"}, {"Look back", "GLANCEBACK", "-1"}, {"Starter", "STARTER", "-1"},
         {"DRS", "DRS", "-1"}, {"KERS", "KERS", "-1"}, {"Brake balance forward", "BALANCEUP", "-1"}, {"Brake balance back", "BALANCEDN", "-1"},
-        {"Celebrate", "ACTION_CELEBRATE", "-1"}, {"Hide damage", "HIDE_DAMAGE", "-1"} };
+        {"Celebrate", "ACTION_CELEBRATE", "-1"}, {"Hide damage", "HIDE_DAMAGE", "-1"}, {"ABS up", "ABSUP", "-1"}, {"ABS down", "ABSDN", "-1"}, {"Traction up", "TCUP", "-1"}, {"Traction down", "TCDN", "-1"}, {"Turbo up", "TURBOUP", "-1"}, {"Turbo down", "TURBODN", "-1"}, {"Engine brake up", "ENGINE_BRAKE_UP", "-1"}, {"Engine brake down", "ENGINE_BRAKE_DN", "-1"}, {"MGU-K delivery up", "MGUK_DELIVERY_UP", "-1"}, {"MGU-K delivery down", "MGUK_DELIVERY_DN", "-1"}, {"MGU-K recovery up", "MGUK_RECOVERY_UP", "-1"}, {"MGU-K recovery down", "MGUK_RECOVERY_DN", "-1"}, {"MGU-H mode", "MGUH_MODE", "-1"}, {"ABS", "ABS", "-1"}, {"Traction control", "TRACTION_CONTROL", "-1"}, {"Auto shifter", "AUTO_SHIFTER", "-1"}, {"Ideal line", "IDEAL_LINE", "-1"}, {"Toggle AI", "ACTIVATE_AI", "-1"}, {"Reset race", "RESET_RACE", "-1"}, {"Mouse steering", "MOUSE_STEERING", "-1"}, {"Hide apps", "HIDE_APPS", "-1"}, {"Show damage", "SHOW_DAMAGE", "-1"}, {"Driver names", "DRIVER_NAMES", "-1"}, {"Player car", "PLAYER_CAR", "-1"}, {"Next car", "NEXT_CAR", "-1"}, {"Previous car", "PREVIOUS_CAR", "-1"}, {"Start replay", "START_REPLAY", "-1"}, {"Pause replay", "PAUSE_REPLAY", "-1"}, {"Fast forward", "FFWD", "-1"}, {"Rewind", "REV", "-1"}, {"Slow motion", "SLOWMO", "-1"}, {"Next lap", "NEXT_LAP", "-1"}, {"Previous lap", "PREVIOUS_LAP", "-1"} };
     std::vector<std::string> have;
     for (auto& a : actions) {
         have.push_back(a[1]);
@@ -610,7 +618,13 @@ static std::string group(const Set& s) {  // which tab a setting belongs to; "" 
     std::string sec = s.sec, key = s.key;
     if (s.page == 3) {
         if (sec == "HEADER") return "";
-        if (s.kind == 4 || key == "XBOXBUTTON") return "Bindings";
+        if (s.kind == 4 || key == "XBOXBUTTON") {
+            auto in = [&](const char* list) { return std::string(list).find(" " + sec + " ") != std::string::npos; };
+            if (in(" ACTION_CHANGE_CAMERA GLANCELEFT GLANCERIGHT GLANCEBACK HIDE_APPS IDEAL_LINE DRIVER_NAMES SHOW_DAMAGE HIDE_DAMAGE ACTION_CELEBRATE ACTION_CLAIM ")) return "View & UI";
+            if (in(" START_REPLAY PAUSE_REPLAY FFWD REV SLOWMO NEXT_LAP PREVIOUS_LAP PLAYER_CAR NEXT_CAR PREVIOUS_CAR ")) return "Replay";
+            if (in(" KEYBOARD GEARUP GEARDN HANDBRAKE STARTER MOUSE_STEERING ACTIVATE_AI RESET_RACE ")) return "Driving";
+            return "Car";
+        }
         if (key.rfind("MOUSE", 0) == 0 || key == "RUMBLE_INTENSITY") return "Mouse and rumble";
         return "Steering";
     }
@@ -642,7 +656,7 @@ static void settingsPage(const char* title) {
     std::string& cur = tab[page];
     if (!tabs.empty() && std::find(tabs.begin(), tabs.end(), cur) == tabs.end()) cur = tabs[0];
     for (size_t i = 0; i < tabs.size(); i++) {
-        if (i) ImGui::SameLine();
+        if (i % 4) ImGui::SameLine();
         if (cur == tabs[i] ? primary(tabs[i].c_str(), Z(180, 40)) : ImGui::Button(tabs[i].c_str(), Z(180, 40))) { cur = tabs[i]; waiting = nullptr; }
     }
     auto shown = [&](const Set& s) { return visible(s) && (group(s).empty() || group(s) == cur); };
