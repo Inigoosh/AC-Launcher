@@ -1794,7 +1794,6 @@ static void draw(HWND hwnd) {
         cspSettings();
     } else settingsPage(names[page]);
     ImGui::EndChild();
-    ImGui::EndChild();
     ImGui::End();
 }
 static void target() {
