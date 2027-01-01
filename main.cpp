@@ -289,6 +289,92 @@ static std::vector<Set> sets = {
     {5, "Tyres", "audio.ini", "LEVELS", "TYRES", 0, 0, 1, "1"},
     {5, "Surfaces", "audio.ini", "LEVELS", "SURFACES", 0, 0, 1, "1"},
     {5, "Wind", "audio.ini", "LEVELS", "WIND", 0, 0, 1, "1"},
+    {4, "AA quality", "video.ini", "VIDEO", "AAQUALITY", 5, 0, 8, "0"},
+    {4, "Frame cap (ms per frame, 0 = off)", "video.ini", "VIDEO", "FPS_CAP_MS", 0, 0.0f, 50.0f, "0.0"},
+    {4, "Disable legacy HDR", "video.ini", "VIDEO", "DISABLE_LEGACY_HDR", 1, 0, 1, "0"},
+    {4, "Smoke in mirrors", "video.ini", "EFFECTS", "RENDER_SMOKE_IN_MIRROR", 1, 0, 1, "0"},
+    {5, "Opponents", "audio.ini", "LEVELS", "OPPONENTS", 0, 0.0f, 1.0f, "0.8"},
+    {5, "Music", "audio.ini", "LEVELS", "MUSIC", 0, 0.0f, 1.0f, "0.5"},
+    {5, "Menu sounds", "audio.ini", "LEVELS", "UISOUNDS", 0, 0.0f, 1.0f, "0.7"},
+    {5, "Dirt under car", "audio.ini", "LEVELS", "DIRT_BOTTOM", 0, 0.0f, 1.0f, "1.0"},
+    {5, "Skid sound entry point", "audio.ini", "SKIDS", "ENTRY_POINT", 5, 0, 200, "100"},
+    {3, "Combine with keyboard (0/1)", "controls.ini", "ADVANCED", "COMBINE_WITH_KEYBOARD_CONTROL", 1, 0, 1, "0"},
+    {3, "Wheel device number", "controls.ini", "STEER", "JOY", 5, -1, 15, "-1"},
+    {3, "Steering axis", "controls.ini", "STEER", "AXLE", 5, -1, 31, "-1"},
+    {3, "Button debounce (ms)", "controls.ini", "STEER", "DEBOUNCING_MS", 5, 0, 500, "50"},
+    {3, "Minimum force", "controls.ini", "FF_TWEAKS", "MIN_FF", 0, 0.0f, 0.5f, "0.05"},
+    {3, "Centre boost gain", "controls.ini", "FF_TWEAKS", "CENTER_BOOST_GAIN", 0, 0.0f, 1.0f, "0.0"},
+    {3, "Centre boost range", "controls.ini", "FF_TWEAKS", "CENTER_BOOST_RANGE", 0, 0.0f, 1.0f, "0.1"},
+    {3, "Kerb effect", "controls.ini", "FF_ENHANCEMENT", "CURBS", 0, 0.0f, 2.0f, "0.4"},
+    {3, "Road effect", "controls.ini", "FF_ENHANCEMENT", "ROAD", 0, 0.0f, 2.0f, "0.5"},
+    {3, "Slip effect", "controls.ini", "FF_ENHANCEMENT", "SLIPS", 0, 0.0f, 2.0f, "0.0"},
+    {3, "ABS effect", "controls.ini", "FF_ENHANCEMENT", "ABS", 0, 0.0f, 2.0f, "0.21"},
+    {3, "Understeer effect (0/1)", "controls.ini", "FF_ENHANCEMENT_2", "UNDERSTEER", 1, 0, 1, "0"},
+    {3, "Force feedback skip steps", "controls.ini", "FF_SKIP_STEPS", "VALUE", 5, 0, 8, "0"},
+    {3, "Throttle device", "controls.ini", "THROTTLE", "JOY", 5, -1, 15, "-1"},
+    {3, "Throttle axis", "controls.ini", "THROTTLE", "AXLE", 5, -1, 31, "-1"},
+    {3, "Throttle axis min", "controls.ini", "THROTTLE", "MIN", 0, -1.0f, 1.0f, "-1.0"},
+    {3, "Throttle axis max", "controls.ini", "THROTTLE", "MAX", 0, -1.0f, 1.0f, "1.0"},
+    {3, "Brake device", "controls.ini", "BRAKES", "JOY", 5, -1, 15, "-1"},
+    {3, "Brake axis", "controls.ini", "BRAKES", "AXLE", 5, -1, 31, "-1"},
+    {3, "Brake axis min", "controls.ini", "BRAKES", "MIN", 0, -1.0f, 1.0f, "-1.0"},
+    {3, "Brake axis max", "controls.ini", "BRAKES", "MAX", 0, -1.0f, 1.0f, "1.0"},
+    {3, "Clutch device", "controls.ini", "CLUTCH", "JOY", 5, -1, 15, "-1"},
+    {3, "Clutch axis", "controls.ini", "CLUTCH", "AXLE", 5, -1, 31, "-1"},
+    {3, "Clutch axis min", "controls.ini", "CLUTCH", "MIN", 0, -1.0f, 1.0f, "-1.0"},
+    {3, "Clutch axis max", "controls.ini", "CLUTCH", "MAX", 0, -1.0f, 1.0f, "1.0"},
+    {3, "Handbrake device", "controls.ini", "HANDBRAKE", "JOY", 5, -1, 15, "-1"},
+    {3, "Handbrake axis", "controls.ini", "HANDBRAKE", "AXLE", 5, -1, 31, "-1"},
+    {3, "Handbrake axis min", "controls.ini", "HANDBRAKE", "MIN", 0, -1.0f, 1.0f, "-1.0"},
+    {3, "Handbrake axis max", "controls.ini", "HANDBRAKE", "MAX", 0, -1.0f, 1.0f, "1.0"},
+    {3, "Brake gamma", "controls.ini", "BRAKES", "GAMMA", 0, 1.0f, 4.0f, "2.4"},
+    {3, "H-shifter on (0/1)", "controls.ini", "SHIFTER", "ACTIVE", 1, 0, 1, "0"},
+    {3, "Shifter device", "controls.ini", "SHIFTER", "JOY", 5, -1, 15, "-1"},
+    {3, "Gear 1 button", "controls.ini", "SHIFTER", "GEAR_1", 5, -1, 128, "-1"},
+    {3, "Gear 2 button", "controls.ini", "SHIFTER", "GEAR_2", 5, -1, 128, "-1"},
+    {3, "Gear 3 button", "controls.ini", "SHIFTER", "GEAR_3", 5, -1, 128, "-1"},
+    {3, "Gear 4 button", "controls.ini", "SHIFTER", "GEAR_4", 5, -1, 128, "-1"},
+    {3, "Gear 5 button", "controls.ini", "SHIFTER", "GEAR_5", 5, -1, 128, "-1"},
+    {3, "Gear 6 button", "controls.ini", "SHIFTER", "GEAR_6", 5, -1, 128, "-1"},
+    {3, "Gear 7 button", "controls.ini", "SHIFTER", "GEAR_7", 5, -1, 128, "-1"},
+    {3, "Gear R button", "controls.ini", "SHIFTER", "GEAR_R", 5, -1, 128, "-1"},
+    {3, "Gear up wheel device", "controls.ini", "GEARUP", "JOY", 5, -1, 15, "-1"},
+    {3, "Gear up wheel button", "controls.ini", "GEARUP", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Gear down wheel device", "controls.ini", "GEARDN", "JOY", 5, -1, 15, "-1"},
+    {3, "Gear down wheel button", "controls.ini", "GEARDN", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Handbrake wheel device", "controls.ini", "HANDBRAKE", "JOY", 5, -1, 15, "-1"},
+    {3, "Handbrake wheel button", "controls.ini", "HANDBRAKE", "BUTTON", 5, -1, 128, "-1"},
+    {3, "DRS wheel device", "controls.ini", "DRS", "JOY", 5, -1, 15, "-1"},
+    {3, "DRS wheel button", "controls.ini", "DRS", "BUTTON", 5, -1, 128, "-1"},
+    {3, "KERS wheel device", "controls.ini", "KERS", "JOY", 5, -1, 15, "-1"},
+    {3, "KERS wheel button", "controls.ini", "KERS", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Brake bias forward wheel device", "controls.ini", "BALANCEUP", "JOY", 5, -1, 15, "-1"},
+    {3, "Brake bias forward wheel button", "controls.ini", "BALANCEUP", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Brake bias back wheel device", "controls.ini", "BALANCEDN", "JOY", 5, -1, 15, "-1"},
+    {3, "Brake bias back wheel button", "controls.ini", "BALANCEDN", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Starter wheel device", "controls.ini", "STARTER", "JOY", 5, -1, 15, "-1"},
+    {3, "Starter wheel button", "controls.ini", "STARTER", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Headlights wheel device", "controls.ini", "ACTION_HEADLIGHTS", "JOY", 5, -1, 15, "-1"},
+    {3, "Headlights wheel button", "controls.ini", "ACTION_HEADLIGHTS", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Horn wheel device", "controls.ini", "ACTION_HORN", "JOY", 5, -1, 15, "-1"},
+    {3, "Horn wheel button", "controls.ini", "ACTION_HORN", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Camera wheel device", "controls.ini", "ACTION_CHANGE_CAMERA", "JOY", 5, -1, 15, "-1"},
+    {3, "Camera wheel button", "controls.ini", "ACTION_CHANGE_CAMERA", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Look left wheel device", "controls.ini", "GLANCELEFT", "JOY", 5, -1, 15, "-1"},
+    {3, "Look left wheel button", "controls.ini", "GLANCELEFT", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Look right wheel device", "controls.ini", "GLANCERIGHT", "JOY", 5, -1, 15, "-1"},
+    {3, "Look right wheel button", "controls.ini", "GLANCERIGHT", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Look back wheel device", "controls.ini", "GLANCEBACK", "JOY", 5, -1, 15, "-1"},
+    {3, "Look back wheel button", "controls.ini", "GLANCEBACK", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Celebrate wheel device", "controls.ini", "ACTION_CELEBRATE", "JOY", 5, -1, 15, "-1"},
+    {3, "Celebrate wheel button", "controls.ini", "ACTION_CELEBRATE", "BUTTON", 5, -1, 128, "-1"},
+    {3, "Claim wheel device", "controls.ini", "ACTION_CLAIM", "JOY", 5, -1, 15, "-1"},
+    {3, "Claim wheel button", "controls.ini", "ACTION_CLAIM", "BUTTON", 5, -1, 128, "-1"},
+    {3, "FFB post-processing (0/1)", "ff_post_process.ini", "HEADER", "ENABLED", 1, 0, 1, "0"},
+    {3, "FFB gamma", "ff_post_process.ini", "GAMMA", "VALUE", 0, 0.1f, 2.0f, "0.5"},
+    {4, "Camera mode", "video.ini", "CAMERA", "MODE", 2, 0, 0, "DEFAULT|TRIPLE"},
+    {3, "FFB curve type", "ff_post_process.ini", "HEADER", "TYPE", 2, 0, 0, "GAMMA|LUT"},
+    {3, "LUT file", "ff_post_process.ini", "LUT", "CURVE", 2, 0, 0, "crazy1.lut"},
 };
 static fs::path cfgDir() {
     wchar_t docs[MAX_PATH];
@@ -299,7 +385,9 @@ static std::wstring wide(const char* s) { return fs::u8path(s).wstring(); }
 static Set* waiting = nullptr;  // key binding that is listening
 static bool visible(const Set& s) {
     if (s.page != page) return false;
-    if (page != 3 || std::string(s.sec) == "HEADER") return true;
+    if (page != 3 || std::string(s.file) != "controls.ini" || std::string(s.sec) == "HEADER") return true;
+    const std::string part = s.sec, what = s.key;
+    if (part != "KEYBOARD" && part != "X360" && what != "KEY" && what != "XBOXBUTTON") return sets[0].val == "WHEEL";
     if (std::string(s.key) == "XBOXBUTTON") return sets[0].val == "X360";
     if (s.kind == 4) return sets[0].val == "KEYBOARD";
     if (sets[0].val != s.sec) return false;  // sets[0] is the input method
@@ -460,6 +548,21 @@ static Tex texture(const fs::path& p, int blur = 0) {  // loads once, then cache
     if (c) c->Release(); if (fr) fr->Release(); if (d) d->Release(); if (f) f->Release();
     cache[key] = t;
     return t;
+}
+static void outline(ImVec2 size) {  // the chosen layout's map, shown whole
+    ImVec2 a = ImGui::GetCursorScreenPos();
+    fs::path ui = root / "content/tracks" / fs::u8path(track) / "ui", file = ui / fs::u8path(layout) / "outline.png";
+    std::error_code ec;
+    if (!fs::exists(file, ec)) file = ui / "outline.png";
+    Tex t = texture(file);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(a, ImVec2(a.x + size.x, a.y + size.y), IM_COL32(20, 21, 28, 255), 10);
+    if (t.view) {
+        float k = (std::min)(size.x / t.w, size.y / t.h) * 0.92f, w = t.w * k, h = t.h * k;
+        ImVec2 at(a.x + (size.x - w) / 2, a.y + (size.y - h) / 2);
+        dl->AddImage((ImTextureID)t.view, at, ImVec2(at.x + w, at.y + h));
+    }
+    ImGui::Dummy(size);
 }
 static void picture(const fs::path& p, ImVec2 size) {  // cropped to fill the box
     ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + size.x, a.y + size.y), u0(0, 0), u1(1, 1);
@@ -1705,7 +1808,10 @@ static void draw(HWND hwnd) {
     if (page != 0) heading(page == 13 ? "Fix" : page == 6 ? "Custom Shaders Patch" : names[page]);
     float half = (ImGui::GetContentRegionAvail().x - 10) / 2;
     if (page == 0) {
-        float shot = (std::max)(110.0f, ImGui::GetIO().DisplaySize.y * 0.30f);
+        // pictures give up height first, so Launch Game stays on screen
+        const float line = ImGui::GetFrameHeightWithSpacing();
+        const float rest = 2 * (ImGui::GetTextLineHeightWithSpacing() + line) + 5 * line + 128 * ui;
+        float shot = (std::max)(60.0f * ui, (std::min)(ImGui::GetContentRegionAvail().y - rest, ImGui::GetIO().DisplaySize.y * 0.30f));
         auto slider = [](const char* label, const char* id, int* v, int lo, int hi, const char* fmt) {
             ImGui::TextDisabled("%s", label);
             ImGui::SetNextItemWidth(-1); ImGui::SliderInt(id, v, lo, hi, fmt);
@@ -1720,8 +1826,8 @@ static void draw(HWND hwnd) {
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, RED);
         ImGui::PushStyleColor(ImGuiCol_CheckMark, RED);
         // top row: car, track, then the conditions
-        float seam[3] = {}, topY = ImGui::GetCursorScreenPos().y;
-        if (ImGui::BeginTable("top", 4, ImGuiTableFlags_SizingStretchSame)) {
+        float seam[4] = {}, topY = ImGui::GetCursorScreenPos().y;
+        if (ImGui::BeginTable("top", 5, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextColumn(); homeCell();
             picture(carImage(), ImVec2(ImGui::GetContentRegionAvail().x, shot));
             homeFrame();
@@ -1734,6 +1840,9 @@ static void draw(HWND hwnd) {
             if (ImGui::IsItemClicked()) page = 1;
             { std::string was = track; combo("TRACK", tracks, track); if (track != was) loadLayouts(); }
             combo("LAYOUT", layouts, layout);
+            ImGui::TableNextColumn(); homeCell(); seam[3] = ImGui::GetCursorScreenPos().x;
+            outline(ImVec2(ImGui::GetContentRegionAvail().x, shot));
+            ImGui::TextDisabled("LAYOUT MAP");
             ImGui::TableNextColumn(); homeCell(); seam[1] = ImGui::GetCursorScreenPos().x;
             slider("TIME", "##h", &hour, 8, 18, "%d:00");
             slider("AIR TEMPERATURE", "##a", &ambient, 0, 40, "%d C");
