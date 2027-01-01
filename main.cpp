@@ -214,6 +214,7 @@ static bool column(const char* id, const List& items, std::string& sel, float w)
 }
 static ImVec4 RED(0.88f, 0.06f, 0.16f, 1);  // accent colour, changeable in Settings
 static ImVec4 BACK(0.06f, 0.06f, 0.06f, 1), PANEL(0.12f, 0.13f, 0.17f, 1), INK(1, 1, 1, 1);
+static int blurAmount = 0, glass = 0;  // wallpaper blur and see-through panels, in %
 static ImU32 U(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
 static int page = 0, loaded = -1;
 struct Set { int page; const char* label; const char* file; const char* sec; const char* key; int kind; float lo, hi; const char* def; std::string val; bool touched; };
@@ -1097,41 +1098,59 @@ static std::string repairControls(bool force) {
     }
     return ok ? "Controls repaired." : "Could not write controls.ini.";
 }
+static void cspCard(const char* id, const char* title, const ImVec4& edge) {  // close with ImGui::EndChild
+    ImVec4 fill(PANEL.x * 0.72f, PANEL.y * 0.72f, PANEL.z * 0.72f, 1 - glass / 100.0f);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, fill); ImGui::PushStyleColor(ImGuiCol_Border, edge);
+    const float w = (std::min)(ImGui::GetContentRegionAvail().x, 640 * ui);
+    ImGui::BeginChild(id, ImVec2(w, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::PopStyleColor(2);
+    ImGui::TextUnformatted(title); ImGui::Spacing();
+}
 static void cspPage() {
     static int pick = 0;
+    static std::string extra;
     std::error_code ec;
-    ImGui::SetNextItemWidth(200 * ui);
-    ImGui::Combo("##version", &pick, VERSIONS, IM_ARRAYSIZE(VERSIONS));
-    ImGui::SameLine();
+    const ImVec4 plain(0.25f, 0.26f, 0.32f, 1);
+    const fs::path on = root / "dwrite.dll", off = root / "dwrite.dll.disabled";
+    bool active = fs::exists(on, ec);
+    const bool installed = active || fs::exists(off, ec);
+
+    cspCard("get", installed ? "Change version" : "Download CSP", plain);
     ImGui::BeginDisabled(busy);
-    if (primary("Download and install", Z(260, 0))) {
+    ImGui::SetNextItemWidth(-1);
+    ImGui::Combo("##version", &pick, VERSIONS, IM_ARRAYSIZE(VERSIONS));
+    if (primary("Download and install", ImVec2(-1, 48 * ui))) {
         if (!fs::exists(root / "acs.exe", ec)) status = "Pick the game folder first (Settings).";
-        else { busy = true; status.clear(); std::thread(installCsp, std::string(VERSIONS[pick]), root).detach(); }
+        else { busy = true; status.clear(); extra.clear(); std::thread(installCsp, std::string(VERSIONS[pick]), root).detach(); }
     }
     ImGui::EndDisabled();
     if (cspState == 1) ImGui::Text("Downloading: %d MB", (int)cspMB);
     else if (cspState == 2) ImGui::TextUnformatted("Extracting...");
     else if (cspState == 3) ImGui::TextUnformatted("CSP installed.");
     else if (cspState == 4) ImGui::TextUnformatted("Download or install failed.");
-    if (!status.empty()) ImGui::TextUnformatted(status.c_str());
+    if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
+    ImGui::EndChild();
     if (busy) return;
-    fs::path on = root / "dwrite.dll", off = root / "dwrite.dll.disabled";
-    bool active = fs::exists(on, ec);
-    if (!active && !fs::exists(off, ec)) { ImGui::TextUnformatted("CSP is not installed. The game runs vanilla."); return; }
+
+    if (!installed) { ImGui::TextDisabled("CSP is not installed. The game runs vanilla."); if (!extra.empty()) ImGui::TextWrapped("%s", extra.c_str()); return; }
+
+    cspCard("have", ("Installed: CSP " + cspVersion()).c_str(), plain);
     if (toggle("##csp", &active)) {
         if (active) { fs::remove(on, ec); fs::rename(off, on, ec); }
         else { fs::remove(off, ec); fs::rename(on, off, ec); }
         status = ec ? "Close the game and try again." : "";
     }
-    ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP active" : "CSP not active (vanilla)");
-    ImGui::Text("Installed version: %s", cspVersion().c_str());
-    static std::string extra;
-    if (ImGui::Button("Install fonts (ZIP)", Z(220, 40))) extra = installFonts(root);
-    ImGui::SameLine();
-    if (ImGui::Button("Uninstall CSP", Z(200, 40))) { extra = uninstallCsp(root); if (!extra.empty()) { status.clear(); cspState = 0; } }
-    ImGui::SameLine(); ImGui::TextUnformatted(extra.c_str());
-    static std::string fix;
-    ImGui::SameLine(); ImGui::TextUnformatted(fix.c_str());
+    ImGui::SameLine(); ImGui::TextUnformatted(active ? "CSP is on" : "CSP is off (vanilla)");
+    ImGui::EndChild();
+
+    cspCard("remove", "Remove CSP", RED);
+    ImGui::TextWrapped("Takes CSP out of the game and keeps a backup of its extension folder. To play without it for now, just switch it off above.");
+    if (ImGui::Button("Uninstall CSP", ImVec2(-1, 44 * ui))) {  // asks first
+        extra = uninstallCsp(root);
+        if (!extra.empty()) { status.clear(); cspState = 0; }
+    }
+    if (!extra.empty()) ImGui::TextWrapped("%s", extra.c_str());
+    ImGui::EndChild();
 }
 static std::atomic<int> modState{0}, modDone{0};  // state: 1 installing, 2 done, 3 failed, 4 not recognised
 static bool unpack(const fs::path& archive, const fs::path& to) {  // RAR and 7z go through 7z.exe
@@ -1549,7 +1568,6 @@ static void loadLook() {
     in.ignore(); std::getline(in, wallFile);
 }
 static ImVec4* const COLORS[] = { &RED, &BACK, &PANEL, &INK };
-static int blurAmount = 0, glass = 0;  // wallpaper blur and see-through panels, in %
 static void applyColors() {
     ImVec4* c = ImGui::GetStyle().Colors;
     ImVec4 hover(PANEL.x + 0.08f, PANEL.y + 0.09f, PANEL.z + 0.10f, 1);
@@ -1656,6 +1674,14 @@ static void lookSettings() {
         ImGui::SetNextItemWidth(360 * ui); ImGui::SliderInt("Blur", &blurAmount, 0, 100, "%d%%"); if (ImGui::IsItemDeactivatedAfterEdit()) saveColors();
         ImGui::SetNextItemWidth(360 * ui); ImGui::SliderInt("Darkness", &dark, 0, 90, "%d%%"); if (ImGui::IsItemDeactivatedAfterEdit()) saveLook(); }
 }
+// Home page paint: these only draw, so nothing on the page moves
+static void homeFrame() {  // red keyline round the picture under the mouse, to show it can be clicked
+    if (ImGui::IsItemHovered())
+        ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), U(RED), 10, 0, 3 * ui);
+}
+static void homeCell() {  // panel behind one column of the top row
+    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, U(ImVec4(PANEL.x, PANEL.y, PANEL.z, 0.75f * (1 - glass / 100.0f))));
+}
 static void draw(HWND hwnd) {
     wallpaper();
     ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -1666,7 +1692,7 @@ static void draw(HWND hwnd) {
     if (page == 8 && !hasCsp) page = 6;
     if (page == 2) page = 1;  // cars and tracks share one page
     heading("AC");
-    for (int i : { 0, 1, 3, 9, 4, 12, 5, 10, 6, 8, 7 }) {
+    for (int i : { 0, 1, 3, 9, 4, 5, 10, 6, 8, 7 }) {
         if (i == 8 && !hasCsp) continue;
         const float need = ImGui::CalcTextSize(names[i]).x + 24 * ui;
         ImGui::SameLine();
@@ -1684,26 +1710,41 @@ static void draw(HWND hwnd) {
             ImGui::TextDisabled("%s", label);
             ImGui::SetNextItemWidth(-1); ImGui::SliderInt(id, v, lo, hi, fmt);
         };
+        const ImVec4 well(BACK.x, BACK.y, BACK.z, 0.85f), lit(RED.x, RED.y, RED.z, 0.35f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3 * ui);
+        ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 2 * ui);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, well);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, lit);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, lit);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, RED);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, RED);
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, RED);
         // top row: car, track, then the conditions
+        float seam[3] = {}, topY = ImGui::GetCursorScreenPos().y;
         if (ImGui::BeginTable("top", 4, ImGuiTableFlags_SizingStretchSame)) {
-            ImGui::TableNextColumn();
+            ImGui::TableNextColumn(); homeCell();
             picture(carImage(), ImVec2(ImGui::GetContentRegionAvail().x, shot));
+            homeFrame();
             if (ImGui::IsItemClicked()) page = 1;
             { std::string was = car; combo("CAR", cars, car); if (car != was) loadSkins(); }
             combo("LIVERY", skins, skin);
-            ImGui::TableNextColumn();
+            ImGui::TableNextColumn(); homeCell(); seam[0] = ImGui::GetCursorScreenPos().x;
             picture(trackImage(), ImVec2(ImGui::GetContentRegionAvail().x, shot));
+            homeFrame();
             if (ImGui::IsItemClicked()) page = 1;
             { std::string was = track; combo("TRACK", tracks, track); if (track != was) loadLayouts(); }
             combo("LAYOUT", layouts, layout);
-            ImGui::TableNextColumn();
+            ImGui::TableNextColumn(); homeCell(); seam[1] = ImGui::GetCursorScreenPos().x;
             slider("TIME", "##h", &hour, 8, 18, "%d:00");
             slider("AIR TEMPERATURE", "##a", &ambient, 0, 40, "%d C");
             slider("ROAD TEMPERATURE", "##r", &road, 0, 60, "%d C");
-            ImGui::TableNextColumn();
+            ImGui::TableNextColumn(); homeCell(); seam[2] = ImGui::GetCursorScreenPos().x;
             combo("WEATHER", dirs(root / "content/weather"), weather);
             slider("TRACK GRIP", "##g", &grip, 80, 100, "%d%%");
             ImGui::EndTable();
+            for (float x : seam)  // dark gaps that split the row into four panels
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x - ImGui::GetStyle().CellPadding.x - 2 * ui, topY),
+                    ImVec2(x - ImGui::GetStyle().CellPadding.x + 2 * ui, ImGui::GetItemRectMax().y), U(BACK));
         }
         ImGui::Separator();
         // session tabs, with that session's options underneath
@@ -1712,7 +1753,13 @@ static void draw(HWND hwnd) {
             if (i) ImGui::SameLine();
             if (slant(modes[i], Z(124, 40), hotlap == i)) hotlap = i;
         }
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(PANEL.x, PANEL.y, PANEL.z, 0.55f * (1 - glass / 100.0f)));
         ImGui::BeginChild("session", Z(0, -60), ImGuiChildFlags_Borders);
+        ImGui::PopStyleColor();
+        {  // accent rule joining the panel to the session tabs
+            ImVec2 a = ImGui::GetWindowPos();
+            ImGui::GetWindowDrawList()->AddRectFilled(a, ImVec2(a.x + ImGui::GetWindowWidth(), a.y + 3 * ui), U(RED));
+        }
         if (hotlap == 2 && ImGui::BeginTable("race", 2, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextColumn(); slider("LAPS", "##l", &laps, 1, 30, "%d");
             ImGui::TableNextColumn(); slider("AI CARS", "##o", &opponents, 1, 15, "%d");
@@ -1752,7 +1799,16 @@ static void draw(HWND hwnd) {
         ImGui::TextWrapped("%s", status.c_str());
         ImGui::EndChild();
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, ImGui::GetContentRegionAvail().x - 300));
+        {  // livery stripes running into the launch button
+            ImVec2 p = ImGui::GetCursorScreenPos(); float h = 48 * ui, k = h * 0.3f;
+            const float bars[][2] = { {18, 14}, {34, 8}, {46, 4} };  // distance left of the button, width
+            for (auto& b : bars) {
+                float x = p.x - b[0] * ui, w = b[1] * ui;
+                ImGui::GetWindowDrawList()->AddQuadFilled(ImVec2(x + k, p.y), ImVec2(x + k + w, p.y), ImVec2(x + w, p.y + h), ImVec2(x, p.y + h), U(RED));
+            }
+        }
         if (slant("Launch Game", Z(300, 48), true, 1.3f)) launch();
+        ImGui::PopStyleColor(6); ImGui::PopStyleVar(2);
     } else if (page == 1) {
         ImGui::BeginChild("carside", ImVec2(half, 0));
         picture(carImage(), ImVec2(half, half * 0.4f));
